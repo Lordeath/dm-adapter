@@ -161,12 +161,14 @@ ORDER BY PARA_NAME;
 - 达梦支持用 `ON UPDATE NOW()` 在更新普通列时自动刷新时间列。`CURRENT_TIMESTAMP(n)` 对应 `NOW(n)`。表达式省略精度而同一列显式声明 `DATETIME(n)` 或 `TIMESTAMP(n)` 时，也应生成 `NOW(n)`。例如 `DATETIME(0) ... ON UPDATE CURRENT_TIMESTAMP` 对应 `DATETIME(0) ... ON UPDATE NOW(0)`，否则达梦会报 `-2994`。只有目标版本不支持 `ON UPDATE` 时，才使用触发器或应用 SQL 维护更新时间。
 - 过程用当前模式的列不存在条件保护 `ALTER TABLE ... ADD COLUMN ..., ADD INDEX ...`，且只新增一列和该列的普通索引时，可在原分支依次执行补列、列注释和建索引。沿用按表限定的索引名和源条件，其他无法安全拆分的混合操作继续人工确认。
 - MySQL 允许在一条 `ALTER TABLE` 中连续写多个 `MODIFY COLUMN`，达梦需要把它们拆成按原顺序执行的独立 `ALTER TABLE ... MODIFY ...`。脚本转换必须保留第一条语句前的注释，并把每个字段修改作为独立验证单元。
+- 当前模式下以“新增列不存在”保护的单条 `CHANGE COLUMN` 加 `ADD COLUMN`，两列均为可空、默认值为 NULL 的 `DATETIME` 时，可以先改名再补列。旧列和新列同时存在时必须报错。旧列缺失时，仅在新列符合目标定义时继续补列。旧列注释在改名前写入。补列后的注释可以在重跑时补齐，只在列定义符合预期且注释为空时写入。新增非空列、带其他操作或无法确认模式和列名的语句继续人工确认。
 - MySQL 的 `ALTER TABLE ... MODIFY/CHANGE` 会用完整列定义替换旧定义：没有写 `NOT NULL` 就表示字段可空。达梦的 `MODIFY` 如果省略 `NULL`/`NOT NULL`，则会保留字段原有的可空约束；`DEFAULT NULL` 只设置默认值，不能解除 `NOT NULL`。因此转换 MySQL 完整列定义时，源定义显式 `NULL` 或 `NOT NULL` 应原样保留，二者都未写时必须在达梦输出中补充显式 `NULL`，例如 `VARCHAR(255 CHAR) NULL DEFAULT NULL`。
 - 前序同模式建表声明普通有符号 `BIGINT`，且单用途过程以当前模式的 `DATA_TYPE = 'longtext'` 检查保护同列的可空 `MODIFY ... LONGTEXT` 时，可生成分步升级。原存在性查询替换为一次 `ALL_TAB_COLUMNS` 查询。旧列从 `BIGINT` 经 `VARCHAR(32 CHAR) NULL DEFAULT NULL` 原地转为 `CLOB NULL`，仅匹配该中间定义的字符列可续跑，已是 `CLOB` 时跳过。缺列、匹配冲突或其他类型明确报错。源列注释在最终转换前写入，保留数值的文本表示和源列的可空、默认值语义。
 - `UPDATE ... SET a = value AND b = value` 在 MySQL 中会把 `AND` 解释为赋给 `a` 的布尔表达式，而不是同时更新 `a`、`b`；达梦会拒绝这种写法。工具无法判断业务究竟想用逗号更新两列，还是想计算单列布尔值，因此应保留原 SQL 并精确报告原始语义歧义。`SET a = CASE WHEN 条件1 AND 条件2 THEN ... END` 中的 `AND` 属于合法的 CASE 分支条件；本地 DM8 已验证普通 UPDATE、存储过程静态 UPDATE 和 `EXECUTE IMMEDIATE` 动态 UPDATE 均可执行，歧义检测不得把 CASE 内部的条件误认成第二个列赋值。
 - MySQL `information_schema.TABLES/COLUMNS` 不应原样迁移。表存在性检查可映射到 `ALL_TABLES`，列清单可映射到 `ALL_TAB_COLUMNS`，需要创建时间或 schema 名的表详情可映射到 `ALL_OBJECTS`，并按当前 schema 过滤。业务代码同时读取 `COLUMN_TYPE`、注释和默认值时，可从 `SYS.SYSCOLUMNS`、`SYS.SYSOBJECTS`、`SYS.SYSCOLUMNCOMMENTS` 按运行时 schema 和表名重建相同投影；不得把某个项目的 schema 固化到转换规则。
 - `AES_ENCRYPT`、`AES_DECRYPT`、`MD5`、`TO_BASE64` 等加密/编码函数要逐项确认。当前不再把 Base64 包裹 AES 密码场景改写为达梦 `SF_*` 函数，优先通过系统库兼容函数保持 MySQL 调用形态，避免修改业务 SQL。
 - MySQL `/` 具有小数除法语义，达梦的整数/整数可能先截断；对可完整识别的数值、列、日期数值函数、聚合和无子查询括号表达式，应把分子转为 `DECIMAL(38,10)`，并把分母转为 `NULLIF(CAST(... AS DECIMAL(38,10)), 0)`。分母为 0 的容错和达梦参数相关，不能依赖实例容错；无法完整识别表达式边界时仍须人工确认。
+- 除以确定非零的整数字面量时，已能证明分子由 `PI()`、`RADIANS(...)` 返回浮点值的简单算术表达式保留原式。绑定参数、列名和四则运算可以组成这些表达式。整数除法、未知动态片段和分母可能为零的表达式仍按现有规则处理。
 - MyBatis 的 `SUM(CASE ... END) / 10000` 等聚合除法即使内部包含 `<if>` 或 `<choose>`，也应在完整表达式层面重试转换，保留原动态节点和参数。只有各分支的括号独立平衡、操作数不含未知 `${}` 片段、未展开的 `<include>/<foreach>` 或子查询时，才可自动添加数值转换；字符串、注释、XML 属性中的括号和斜杠不得参与 SQL 边界判断。嵌套除法须复查最终输出，整条语句仍存在不安全除法时不得清除人工确认项。
 - SQL Server 风格 `+` 只能在一侧是字符串字面量、`CONCAT`，或 `CAST/CONVERT` 明确声明字符返回类型时改为达梦 `||`。`CAST(... AS DECIMAL)`、`CONVERT(..., DECIMAL)` 等数值结果之间的 `+` 必须保留算术加法，不能仅凭函数名推断为字符串拼接。
 - MySQL 中常见 `SUM(varchar_col)` 依赖隐式转换，达梦可能报类型转换失败。应优先修业务 SQL，显式 `CAST` 且清洗非数字数据。
@@ -174,6 +176,7 @@ ORDER BY PARA_NAME;
 ## 存储过程、函数和触发器
 
 - 达梦官方迁移流程强调：DTS 可以迁移部分对象，但 MySQL 与 DM 在存储过程、函数、触发器语法上差异明显，迁移失败或自动转换后仍不兼容时要按 DM 语法人工重建。
+- MySQL `SIGNAL SQLSTATE '45000'` 的单个 `MESSAGE_TEXT` 字符串或简单变量可以转为达梦 `RAISE_APPLICATION_ERROR`。消息中的分号及成对引号均属于消息内容。注释和其他字符串中的 `SIGNAL` 不触发转换或告警。带其他诊断属性的语句继续人工确认。
 - MySQL 存储过程中的局部变量、游标、异常处理、临时表、动态 SQL、函数调用不能直接照搬。dm-adapter 当前主要处理 MyBatis mapper SQL，遇到存储过程/函数/触发器调用失败，应先判断目标库是否已创建等价对象。
 - MySQL 过程先写 `DROP TABLE IF EXISTS t`、再写 `CREATE TEMPORARY TABLE t` 时，前一条 `DROP` 仍属于该过程局部临时表的初始化语义，即使没有显式 `TEMPORARY` 关键字。转换为达梦 `#t` 局部临时表后应把这类 `DROP` 消解为过程空操作；不能生成位于 `CREATE TABLE #t` 之前的 `DELETE FROM #t`，否则达梦会在编译过程时因临时表尚不存在而把过程标记为无效。
 - 达梦过程解析器在较长过程体中不能稳定接受紧贴在 `CREATE TABLE #局部临时表` 之前的注释，错误位置会误报到首个列类型。转换时应把连续相邻注释原样移到该局部临时表 DDL 之后；不能删除注释内容，也不能把这一类解析器缺陷误判成列类型不支持。
@@ -243,6 +246,7 @@ ORDER BY PARA_NAME;
   - 已被 SQL 引号包住的字符串值，如 `'${item.code}'`，配置值应是不带外层 SQL 引号的普通字符串；如果 `${item.code}` 本身承担 SQL 片段，配置值才可能需要带引号。
 - 同一个 `${...}` 日期或账期参数同时出现在 SQL 字符串字面量内外时，不能把第一次出现位置生成的带引号默认值直接复用到所有位置，否则会产生 `''2024-01-01''` 这类仅由验证器制造的语法错误。对于明确的年度首末账期参数，可在这种混合上下文中生成无引号的 `YYYYMM` 片段；其他无法确定语义的混合上下文仍应保守处理。
 - 原始 SQL 中的 MySQL 用户变量赋值（例如 `@rownum := @rownum + 1`）依赖 MySQL 特有语法及求值顺序。即使失败发生在自动参数解析之后，也应归为原始业务 SQL 问题并保留人工改写提示，不能误报为方法参数或绑定问题。
+- `@@session.time_zone` 和 `@@time_zone` 属于 MySQL 会话系统变量，按会话时区单独报告。转换 Unix 秒数时，必须同时核对业务目标时区和两侧 `FROM_UNIXTIME` 的取值范围。不同版本的 MySQL 与目标达梦可表示的时间戳上限可能不同，不能仅替换系统变量或删去 `CONVERT_TZ`。
 - 动态表名或动态列名缺少业务入参时，验证生成的 `ID`、`test`、空字符串等占位值只用于暴露问题，不能当作真实 SQL 兼容失败。能从 mapper 上下文推断的增强工具，不能推断的写配置或跳过。
 - 缺表、缺视图、缺函数、缺列等测试环境问题可以加入 validation ignore，但必须能从错误信息确认是测试库对象缺失，不应掩盖 mapper 语法错误。
 - 测试库表存在但 mapper 引用的列不存在，且该列名与表中唯一一个现有列仅相差一个字符时，应报告为 `ORIGINAL_SQL_COLUMN_NAME_MISMATCH` / `ORIGINAL_SQL`，提示对照源 DDL 修正原始 mapper。没有这种强相似证据的缺列仍归为 `TEST_SCHEMA_OBJECT`，避免把尚未部署到测试库的新字段误判为原始 SQL。

@@ -282,6 +282,11 @@ class SqlScriptMigrator {
             "(?:" + SQL_SIMPLE_IDENTIFIER_TOKEN + ")(?:\\s*\\.\\s*(?:" + SQL_SIMPLE_IDENTIFIER_TOKEN + "))?";
     private static final String SQL_IDENTIFIER_TOKEN = "`[^`]+`|\"[^\"]+\"|[^\\s(]+";
     private static final String SQL_STRING_LITERAL_TOKEN = "'(?:''|\\\\.|[^'])*'";
+    private static final Pattern MYSQL_PROCEDURE_SIGNAL = Pattern.compile(
+            "(?is)\\bSIGNAL\\s+SQLSTATE\\s+'45000'\\s*"
+                    + "(?:SET\\s+MESSAGE_TEXT\\s*=\\s*(?<message>"
+                    + "'(?:''|\\\\.|[^'\\\\]++)*+'|[A-Za-z_][A-Za-z0-9_$]*)\\s*)?;"
+    );
     private static final Pattern UPDATE_DERIVED_SELECT = Pattern.compile(
             "(?is)\\(\\s*SELECT\\s+(?<value>1|" + SQL_OBJECT_IDENTIFIER_TOKEN + ")\\s+FROM\\s*\\("
     );
@@ -352,6 +357,12 @@ class SqlScriptMigrator {
             MYSQL_GUARDED_OLD_COLUMN + "THEN\\s+(?<body>" + MYSQL_ALTER_TABLE_STATEMENT
                     + "(?:\\s*" + MYSQL_ALTER_TABLE_STATEMENT + ")*)(?=\\s*END\\s+IF\\b)"
     );
+    private static final Pattern MYSQL_GUARDED_COLUMN_RENAME_AND_ADD = Pattern.compile(
+            "(?is)\\bIF\\s+NOT\\s+EXISTS\\s*\\((?<check>" + MYSQL_CURRENT_SCHEMA_COLUMN_LOOKUP + ")\\)"
+                    + "\\s*THEN\\s+(?<ddl>" + MYSQL_ALTER_TABLE_STATEMENT + ")\\s*END\\s+IF\\s*;"
+    );
+    private static final Pattern MYSQL_NULLABLE_DATETIME_COLUMN =
+            Pattern.compile("(?is)DATETIME\\s+NULL(?:\\s+DEFAULT\\s+NULL)?");
     private static final Pattern MYSQL_GUARDED_COLUMN_INDEX_ADD = Pattern.compile(
             "(?is)\\bIF\\s+NOT\\s+EXISTS\\s*\\((?<check>" + MYSQL_CURRENT_SCHEMA_COLUMN_LOOKUP + ")\\)"
                     + "\\s*THEN\\s+(?<ddl>" + MYSQL_ALTER_TABLE_STATEMENT + ")"
@@ -607,11 +618,11 @@ class SqlScriptMigrator {
     private static final Pattern MYSQL_DECLARE_HANDLER_MANUAL_REVIEW_PATTERN = Pattern.compile(
             "(?is)\\bDECLARE\\s+.+?\\s+HANDLER\\s+FOR\\b"
     );
+    private static final Pattern MYSQL_SIGNAL_MANUAL_REVIEW_PATTERN =
+            Pattern.compile("(?is)\\bSIGNAL\\s+SQLSTATE\\b");
     private static final Map<Pattern, String> MANUAL_REVIEW_PATTERNS = Map.of(
             MYSQL_DECLARE_HANDLER_MANUAL_REVIEW_PATTERN,
             "MySQL procedure HANDLER syntax needs manual confirmation for Dameng.",
-            Pattern.compile("(?is)\\bSIGNAL\\s+SQLSTATE\\b"),
-            "MySQL SIGNAL SQLSTATE handling needs manual confirmation for Dameng.",
             Pattern.compile(
                     "(?is)\\bPREPARE\\s+\\w+\\s+FROM\\b|\\bEXECUTE\\s+(?!IMMEDIATE\\b)\\w+\\b|\\bDEALLOCATE\\s+PREPARE\\b"
             ),
@@ -9858,6 +9869,8 @@ class SqlScriptMigrator {
             converted = replaceOutsideIgnoredText(sql, MYSQL_GUARDED_COLUMN_ALTERS,
                     matcher -> renderGuardedMysqlColumnAlters(sql, matcher));
             if (hasRename) {
+                converted = replaceOutsideIgnoredText(converted, MYSQL_GUARDED_COLUMN_RENAME_AND_ADD,
+                        this::renderGuardedMysqlColumnRenameAndAdd);
                 String grouped = converted;
                 converted = replaceOutsideIgnoredText(grouped, MYSQL_GUARDED_COLUMN_CHANGE_PATTERN,
                         matcher -> renderGuardedMysqlColumnChange(grouped, matcher));
@@ -9874,6 +9887,81 @@ class SqlScriptMigrator {
             }
         }
         return RoutineStaticSqlConversion.supported(converted);
+    }
+
+    private String renderGuardedMysqlColumnRenameAndAdd(Matcher guard) {
+        String ddl = guard.group("ddl");
+        Matcher alter = ALTER_TABLE_BODY_PATTERN.matcher(ddl.substring(0, ddl.length() - 1));
+        if (!alter.matches() || containsSqlComment(ddl) || ddl.indexOf('\\') >= 0) {
+            return guard.group();
+        }
+        List<String> parts = splitTopLevelComma(alter.group("body"));
+        if (parts.size() != 2) {
+            return guard.group();
+        }
+        Matcher change = MYSQL_GROUPED_CHANGE_COLUMN.matcher(parts.get(0).strip());
+        Matcher add = MYSQL_GROUPED_ADD_COLUMN.matcher(parts.get(1).strip());
+        if (!change.matches() || !add.matches()
+                || !MYSQL_NULLABLE_DATETIME_COLUMN.matcher(change.group("definition")).matches()
+                || !MYSQL_NULLABLE_DATETIME_COLUMN.matcher(add.group("definition")).matches()) {
+            return guard.group();
+        }
+        String table = alter.group("table");
+        String oldColumn = change.group("old");
+        String renamedColumn = change.group("name");
+        String addedColumn = add.group("name");
+        if (!List.of(table, oldColumn, renamedColumn, addedColumn).stream()
+                .allMatch(name -> isSimpleIdentifier(unquoteIdentifier(name)))
+                || sameIdentifier(oldColumn, renamedColumn)
+                || sameIdentifier(oldColumn, addedColumn)
+                || sameIdentifier(renamedColumn, addedColumn)
+                || !checksMysqlColumn(guard.group("check"), table, addedColumn)) {
+            return guard.group();
+        }
+
+        String oldLookup = currentSchemaColumnLookup("ALL_TAB_COLUMNS", table, oldColumn);
+        String renamedLookup = currentSchemaColumnLookup("ALL_TAB_COLUMNS", table, renamedColumn);
+        String addedLookup = currentSchemaColumnLookup("ALL_TAB_COLUMNS", table, addedColumn);
+        String nullableDatetime = " AND UPPER(DATA_TYPE) IN ('DATETIME', 'TIMESTAMP') AND NULLABLE = 'Y'"
+                + " AND (DATA_DEFAULT IS NULL OR UPPER(TRIM(DATA_DEFAULT)) = 'NULL')";
+        List<String> renameDdl = new ArrayList<>();
+        appendMysqlColumnChangeDdl(renameDdl, table, change);
+        String addDdl = "ALTER TABLE " + table + " ADD " + addedColumn + " "
+                + collapseSqlWhitespaceOutsideQuotedText(add.group("definition"));
+        String rendered = """
+                IF NOT EXISTS (%s) THEN
+                    IF EXISTS (%s) THEN
+                        IF EXISTS (%s) THEN
+                            RAISE_APPLICATION_ERROR(-20000, 'Both source and target columns exist for CHANGE COLUMN');
+                        END IF;
+                        %s
+                    ELSE
+                        IF NOT EXISTS (%s) THEN
+                            RAISE_APPLICATION_ERROR(-20000, 'Cannot resume CHANGE COLUMN from the current column definition');
+                        END IF;
+                    END IF;
+                    %s
+                END IF;""".formatted(addedLookup, oldLookup, renamedLookup,
+                renderColumnAlterDdl(renameDdl, "        "), renamedLookup + nullableDatetime,
+                renderColumnAlterDdl(List.of(addDdl), "    "));
+        if (add.group("comment") != null) {
+            String commentLookup = currentSchemaColumnLookup("ALL_COL_COMMENTS", table, addedColumn)
+                    + " AND COMMENTS IS NULL AND EXISTS (" + renamedLookup + nullableDatetime + ")"
+                    + " AND EXISTS (" + addedLookup + nullableDatetime + ") AND NOT EXISTS (" + oldLookup + ")";
+            rendered += """
+                    \nIF EXISTS (%s) THEN
+                        %s
+                    END IF;""".formatted(commentLookup, renderColumnAlterDdl(List.of(
+                    "COMMENT ON COLUMN " + table + "." + addedColumn + " IS " + add.group("comment")
+            ), "    "));
+        }
+        return rendered;
+    }
+
+    private String currentSchemaColumnLookup(String view, String table, String column) {
+        return "SELECT 1 FROM " + view + " WHERE OWNER = SF_GET_SCHEMA_NAME_BY_ID(CURRENT_SCHID)"
+                + " AND UPPER(TABLE_NAME) = UPPER(" + sqlStringLiteral(unquoteIdentifier(table)) + ")"
+                + " AND UPPER(COLUMN_NAME) = UPPER(" + sqlStringLiteral(unquoteIdentifier(column)) + ")";
     }
 
     private String renderGuardedMysqlColumnAlters(String sql, Matcher guard) {
@@ -12997,14 +13085,9 @@ class SqlScriptMigrator {
         if (!isCreateProcedureStatement(sql)) {
             return sql;
         }
-        String converted = Pattern.compile(
-                        "(?is)\\bSIGNAL\\s+SQLSTATE\\s+'45000'\\s+SET\\s+MESSAGE_TEXT\\s*=\\s*([^;]+)"
-                )
-                .matcher(sql)
-                .replaceAll("RAISE_APPLICATION_ERROR(-20000, $1)");
-        return Pattern.compile("(?is)\\bSIGNAL\\s+SQLSTATE\\s+'45000'\\s*;")
-                .matcher(converted)
-                .replaceAll("RAISE_APPLICATION_ERROR(-20000, 'SQLSTATE 45000');");
+        return replaceOutsideIgnoredText(sql, MYSQL_PROCEDURE_SIGNAL, matcher ->
+                "RAISE_APPLICATION_ERROR(-20000, "
+                        + Objects.requireNonNullElse(matcher.group("message"), "'SQLSTATE 45000'") + ");");
     }
 
     private String convertMysqlProcedureDeleteAliasStar(String sql) {
@@ -19061,6 +19144,9 @@ class SqlScriptMigrator {
         String suspiciousLengthModifyReason = suspiciousLengthModifyReason(sql);
         if (!suspiciousLengthModifyReason.isBlank()) {
             return suspiciousLengthModifyReason;
+        }
+        if (MYSQL_SIGNAL_MANUAL_REVIEW_PATTERN.matcher(searchableSql).find()) {
+            return "MySQL SIGNAL SQLSTATE handling needs manual confirmation for Dameng.";
         }
         boolean containsHandler = containsKeywordOutsideIgnoredText(searchableSql, "HANDLER");
         for (Map.Entry<Pattern, String> entry : MANUAL_REVIEW_PATTERNS.entrySet()) {

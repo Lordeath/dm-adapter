@@ -1505,7 +1505,9 @@ public class MySqlToDmSqlConverter implements SqlConverter {
                 if (left != null
                         && right != null
                         && (isDecimalArithmeticExpression(left.text())
-                        || isDecimalArithmeticExpression(right.text()))) {
+                        || isDecimalArithmeticExpression(right.text())
+                        || (right.text().matches("[+-]?[1-9][0-9]*")
+                        && nativeArithmeticType(left.text(), 0) == NativeArithmeticType.FLOATING_POINT))) {
                     index++;
                     continue;
                 }
@@ -2040,6 +2042,63 @@ public class MySqlToDmSqlConverter implements SqlConverter {
         return functionCall != null && isDecimalCastFunction(trimmed, functionCall);
     }
 
+    private NativeArithmeticType nativeArithmeticType(String expression, int depth) {
+        if (depth > 32) {
+            return NativeArithmeticType.UNKNOWN;
+        }
+        boolean floatingPoint = false;
+        int index = skipWhitespace(expression, 0);
+        while (index < expression.length()) {
+            int end = arithmeticOperandEnd(expression, index);
+            if (end < 0) {
+                return NativeArithmeticType.UNKNOWN;
+            }
+            NativeArithmeticType termType = nativeArithmeticTermType(expression.substring(index, end).strip(), depth);
+            if (termType == NativeArithmeticType.UNKNOWN) {
+                return termType;
+            }
+            floatingPoint |= termType == NativeArithmeticType.FLOATING_POINT;
+            index = skipWhitespace(expression, end);
+            if (index == expression.length()) {
+                return floatingPoint ? NativeArithmeticType.FLOATING_POINT : NativeArithmeticType.NUMERIC;
+            }
+            if ("+-*/".indexOf(expression.charAt(index)) < 0) {
+                return NativeArithmeticType.UNKNOWN;
+            }
+            index = skipWhitespace(expression, index + 1);
+        }
+        return NativeArithmeticType.UNKNOWN;
+    }
+
+    private NativeArithmeticType nativeArithmeticTermType(String term, int depth) {
+        if (term.startsWith("+") || term.startsWith("-")) {
+            term = term.substring(1).stripLeading();
+        }
+        if (term.startsWith("(") && matchingFinalParen(term)) {
+            return nativeArithmeticType(term.substring(1, term.length() - 1), depth + 1);
+        }
+        FunctionCall function = readArithmeticOnlyFunctionCall(term);
+        if (function != null) {
+            String name = term.substring(0, function.openParenIndex()).strip();
+            if ((name.equalsIgnoreCase("PI") && function.body().isBlank())
+                    || (name.equalsIgnoreCase("RADIANS")
+                    && nativeArithmeticType(function.body(), depth + 1) != NativeArithmeticType.UNKNOWN)) {
+                return NativeArithmeticType.FLOATING_POINT;
+            }
+            return NativeArithmeticType.UNKNOWN;
+        }
+        if (term.matches("(?:\\d+(?:\\.\\d*)?|\\.\\d+)")
+                || (startsHashMyBatisPlaceholder(term, 0) && term.endsWith("}"))
+                || isSimpleQualifiedIdentifier(term)) {
+            return NativeArithmeticType.NUMERIC;
+        }
+        return NativeArithmeticType.UNKNOWN;
+    }
+
+    private enum NativeArithmeticType {
+        UNKNOWN, NUMERIC, FLOATING_POINT
+    }
+
     private boolean isNullifExpression(String expression) {
         return readOnlyFunctionCall(expression.trim(), "NULLIF") != null;
     }
@@ -2147,8 +2206,9 @@ public class MySqlToDmSqlConverter implements SqlConverter {
         if (!statefulUserVariableReason.isBlank()) {
             return statefulUserVariableReason;
         }
-        if (containsMysqlUserVariable(sql)) {
-            return "MySQL user variables such as @var require ROW_NUMBER, explicit variables, or procedure-level rewrite for Dameng.";
+        String variableReason = mysqlVariableReviewReason(sql);
+        if (!variableReason.isBlank()) {
+            return variableReason;
         }
         String mysqlFunction = firstMySqlFunctionRequiringReview(sql);
         if (!mysqlFunction.isBlank()) {
@@ -2273,36 +2333,41 @@ public class MySqlToDmSqlConverter implements SqlConverter {
         return false;
     }
 
-    private boolean containsMysqlUserVariable(String sql) {
+    private String mysqlVariableReviewReason(String sql) {
+        boolean hasSystemVariable = false;
+        boolean hasSessionTimeZone = false;
         int index = 0;
         while (index < sql.length()) {
-            char current = sql.charAt(index);
-            if (current == '\'') {
-                index = skipSingleQuotedString(sql, index);
-            } else if (current == '"') {
-                index = skipDoubleQuotedText(sql, index);
-            } else if (current == '`') {
-                BacktickIdentifier identifier = readBacktickIdentifier(sql, index);
-                index = identifier.closed() ? identifier.nextIndex() : index + 1;
-            } else if (startsMyBatisPlaceholder(sql, index)) {
-                index = skipMyBatisPlaceholder(sql, index);
-            } else if (startsLineComment(sql, index)) {
-                index = skipUntilLineEnd(sql, index);
-            } else if (startsBlockComment(sql, index)) {
-                index = skipUntilBlockCommentEnd(sql, index);
-            } else if (current == '@') {
-                int next = index + 1;
-                if (next < sql.length()
-                        && sql.charAt(next) != '@'
-                        && isMysqlUserVariablePart(sql.charAt(next))) {
-                    return true;
+            int ignoredEnd = skipSqlIgnoredText(sql, index);
+            if (ignoredEnd > index) {
+                index = ignoredEnd;
+                continue;
+            }
+            if (sql.charAt(index++) != '@' || index == sql.length()) {
+                continue;
+            }
+            if (sql.charAt(index) != '@') {
+                if (isMysqlUserVariablePart(sql.charAt(index))) {
+                    return "MySQL user variables such as @var require ROW_NUMBER, explicit variables, "
+                            + "or procedure-level rewrite for Dameng.";
                 }
-                index++;
-            } else {
+                continue;
+            }
+            int start = ++index;
+            while (index < sql.length() && isMysqlUserVariablePart(sql.charAt(index))) {
                 index++;
             }
+            if (start < index) {
+                hasSystemVariable = true;
+                String variable = sql.substring(start, index);
+                hasSessionTimeZone |= variable.equalsIgnoreCase("session.time_zone")
+                        || variable.equalsIgnoreCase("time_zone");
+            }
         }
-        return false;
+        if (hasSessionTimeZone) {
+            return "MySQL 会话时区系统变量需要按达梦会话时区和业务目标时区核对时间转换。";
+        }
+        return hasSystemVariable ? "MySQL 系统变量需要核对达梦等价的配置或表达式。" : "";
     }
 
     private String interdependentUserVariableAssignmentReason(String sql) {

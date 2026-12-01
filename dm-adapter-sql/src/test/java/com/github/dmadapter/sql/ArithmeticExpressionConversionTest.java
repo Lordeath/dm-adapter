@@ -10,6 +10,48 @@ class ArithmeticExpressionConversionTest {
     private final MySqlToDmSqlConverter converter = new MySqlToDmSqlConverter();
 
     @Test
+    void retainsFloatingPointTrigonometricDivisionByNonzeroConstants() {
+        List.of(
+                "SELECT SIN(RADIANS(#{point.latitude} - t.latitude) / 2) FROM sample_geo t",
+                "SELECT SIN((#{latitude} * PI( ) / 180 - t.latitude * PI() / 180) / 2) FROM sample_geo t",
+                "SELECT (1.5 * PI() / 180 - t.longitude * PI() / 180) / 2 FROM sample_geo t"
+        ).forEach(sql -> {
+            var result = converter.convert(sql);
+            assertThat(result.manualReviewRequired()).as(sql).isFalse();
+            assertThat(result.convertedSql()).isEqualTo(sql);
+        });
+    }
+
+    @Test
+    void trigonometricOperandDoesNotHideIntegerOrPotentiallyZeroDivisions() {
+        String mixed = "SELECT RADIANS(t.angle) / 2, 1 / 2 FROM sample_geo t";
+        var result = converter.convert(mixed);
+        assertThat(result.manualReviewRequired()).isFalse();
+        assertThat(result.convertedSql()).contains("RADIANS(t.angle) / 2", "CAST(1 AS DECIMAL(38,10))");
+
+        List.of(
+                "SELECT RADIANS(t.angle) / 0 FROM sample_geo t",
+                "SELECT RADIANS(${angleExpression}) / 2 FROM sample_geo t"
+        ).forEach(sql -> assertThat(converter.convert(sql).manualReviewRequired()).as(sql).isTrue());
+    }
+
+    @Test
+    void distinguishesMysqlSessionSettingsFromUserVariables() {
+        String sql = """
+                SELECT DATE_FORMAT(CONVERT_TZ(FROM_UNIXTIME(event_time), @@session.time_zone, '+08:00'), '%k')
+                FROM sample_events
+                """;
+        var result = converter.convert(sql);
+
+        assertThat(result.manualReviewRequired()).isTrue();
+        assertThat(result.reason()).contains("MySQL 会话时区").doesNotContain("ROW_NUMBER");
+        assertThat(result.convertedSql()).isEqualTo(sql);
+        assertThat(converter.convert("SELECT @sample, @@session.time_zone").reason())
+                .contains("user variables");
+        assertThat(converter.convert("SELECT '@@session.time_zone'").manualReviewRequired()).isFalse();
+    }
+
+    @Test
     void convertsDynamicAggregateNumeratorAndDenominatorAndIsIdempotent() {
         String numerator = "SUM(CASE WHEN active = 1 <if test=\"paidOnly\">AND paid = 1</if> "
                 + "THEN amount ELSE 0 END)";

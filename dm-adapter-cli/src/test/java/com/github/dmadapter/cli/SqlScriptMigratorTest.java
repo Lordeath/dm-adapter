@@ -6960,6 +6960,102 @@ class SqlScriptMigratorTest {
     }
 
     @Test
+    void preservesSignalMessageWithLiteralSemicolonAndQuotedText() throws Exception {
+        ConvertedScript converted = migrateSingleScript("""
+                DELIMITER $$
+                CREATE PROCEDURE sample_signal()
+                BEGIN
+                    -- SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'comment; unchanged';
+                    SELECT 'SIGNAL SQLSTATE ''45000''; literal text';
+                    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'first; sample ''quoted'' value';
+                END$$
+                DELIMITER ;
+                """);
+
+        assertThat(converted.report().manualReviewItems()).isEmpty();
+        assertThat(converted.sql()).contains(
+                "RAISE_APPLICATION_ERROR(-20000, 'first; sample ''quoted'' value');",
+                "-- SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'comment; unchanged';",
+                "'SIGNAL SQLSTATE ''45000''; literal text'"
+        );
+    }
+
+    @Test
+    void retainsSignalWithAdditionalDiagnosticItemsForReview() throws Exception {
+        ConvertedScript converted = migrateSingleScript("""
+                DELIMITER $$
+                CREATE PROCEDURE sample_signal()
+                BEGIN
+                    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'first; second', MYSQL_ERRNO = 5000;
+                END$$
+                DELIMITER ;
+                """);
+
+        assertThat(converted.report().manualReviewItems()).singleElement().satisfies(item ->
+                assertThat(item.reason()).contains("SIGNAL SQLSTATE"));
+        assertThat(converted.sql()).contains("SET MESSAGE_TEXT = 'first; second', MYSQL_ERRNO = 5000")
+                .doesNotContain("RAISE_APPLICATION_ERROR");
+    }
+
+    @Test
+    void convertsGuardedDatetimeRenameAndAddWithResumeChecks() throws Exception {
+        ConvertedScript converted = migrateSingleScript("""
+                DROP PROCEDURE IF EXISTS sample_update;
+                DELIMITER $$
+                CREATE PROCEDURE sample_update()
+                BEGIN
+                    IF NOT EXISTS (SELECT COLUMN_NAME FROM information_schema.COLUMNS
+                        WHERE TABLE_SCHEMA = (SELECT DATABASE()) AND TABLE_NAME = 'sample_records'
+                          AND COLUMN_NAME = 'changed_at') THEN
+                        ALTER TABLE sample_records
+                            CHANGE COLUMN old_created_at created_at DATETIME NULL DEFAULT NULL
+                                COMMENT 'Created at' AFTER id,
+                            ADD COLUMN changed_at DATETIME NULL COMMENT 'Last change' AFTER created_at;
+                    END IF;
+                END$$
+                DELIMITER ;
+                CALL sample_update();
+                DROP PROCEDURE IF EXISTS sample_update;
+                """);
+
+        assertThat(converted.report().manualReviewItems()).isEmpty();
+        assertThat(converted.sql()).containsSubsequence(
+                        "Both source and target columns exist",
+                        "MODIFY old_created_at DATETIME NULL DEFAULT NULL",
+                        "COMMENT ON COLUMN sample_records.old_created_at IS ''Created at''",
+                        "RENAME COLUMN old_created_at TO created_at",
+                        "NULLABLE = 'Y'", "Cannot resume CHANGE COLUMN",
+                        "ALTER TABLE sample_records ADD changed_at DATETIME NULL",
+                        "FROM ALL_COL_COMMENTS", "COMMENTS IS NULL",
+                        "COMMENT ON COLUMN sample_records.changed_at IS ''Last change''")
+                .doesNotContain("ALTER TABLE sample_records CHANGE COLUMN", "CALL sample_update", "AFTER id");
+    }
+
+    @Test
+    void retainsMixedModifyAndAddWithoutNonNullBackfillRuleForReview() throws Exception {
+        ConvertedScript converted = migrateSingleScript("""
+                DELIMITER $$
+                CREATE PROCEDURE sample_update()
+                BEGIN
+                    IF NOT EXISTS (SELECT 1 FROM information_schema.COLUMNS
+                        WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'sample_records'
+                          AND COLUMN_NAME = 'archived') THEN
+                        ALTER TABLE sample_records
+                            MODIFY COLUMN name VARCHAR(255),
+                            ADD COLUMN source_id BIGINT NOT NULL,
+                            ADD COLUMN archived INT DEFAULT 0;
+                    END IF;
+                END$$
+                DELIMITER ;
+                """);
+
+        assertThat(converted.report().manualReviewItems()).singleElement().satisfies(item ->
+                assertThat(item.reason()).contains("多个 ADD COLUMN"));
+        assertThat(converted.sql()).contains("ADD COLUMN source_id BIGINT NOT NULL")
+                .doesNotContain("EXECUTE IMMEDIATE", "ADD (");
+    }
+
+    @Test
     void convertsGuardedIntegerColumnChangesWithRenameLast() throws Exception {
         ConvertedScript converted = migrateSingleScript("""
                 DROP PROCEDURE IF EXISTS sample_rename_columns;
