@@ -2123,6 +2123,10 @@ public class MySqlToDmSqlConverter implements SqlConverter {
             cursor++;
         }
         String tagName = sql.substring(nameStart, cursor).toLowerCase(Locale.ROOT);
+        if (tagName.equals("script")) {
+            int end = skipWhitespace(sql, cursor);
+            return end < sql.length() && sql.charAt(end) == '>';
+        }
         if (!Set.of(
                 "bind",
                 "choose",

@@ -22,6 +22,41 @@ class MapperAnnotationMigratorTest {
     Path tempDir;
 
     @Test
+    void onlyRewritesDivisionInsideAnnotationScript() throws Exception {
+        writeFile("src/main/java/com/example/SampleMapper.java", """
+                package com.example;
+
+                import org.apache.ibatis.annotations.Select;
+
+                public interface SampleMapper {
+                    @Select({"<script>", "SELECT id FROM sample_table",
+                        "<if test='enabled'>WHERE active = 1</if>", "</script>"})
+                    Long selectId(boolean enabled);
+
+                    @Select({"<script>", "SELECT amount / 2 FROM sample_table",
+                        "<if test='enabled'>WHERE active = 1</if>", "</script>"})
+                    Double selectRatio(boolean enabled);
+                }
+                """);
+
+        MapperMigrationResult result = new MapperAnnotationMigrator().migrate(
+                scanResult(List.of()),
+                AdapterContext.builder(tempDir).dryRun(true).build(),
+                new MySqlToDmSqlConverter(),
+                SqlRewriteConfig.empty()
+        );
+
+        assertThat(result.manualReviewItems()).isEmpty();
+        assertThat(result.automaticConversions()).singleElement().satisfies(change -> {
+            assertThat(change.statementId()).isEqualTo("com.example.SampleMapper.selectRatio");
+            assertThat(change.convertedSql()).contains(
+                    "<script>", "<if test='enabled'>WHERE active = 1</if>", "</script>",
+                    "CAST(amount AS DECIMAL(38,10)) / NULLIF(CAST(2 AS DECIMAL(38,10)), 0)"
+            );
+        });
+    }
+
+    @Test
     void extractsAnnotationSqlToMapperDmXmlAndRewritesIt() throws Exception {
         writeFile("src/main/java/com/example/VoucherTaskMapper.java", """
                 package com.example;

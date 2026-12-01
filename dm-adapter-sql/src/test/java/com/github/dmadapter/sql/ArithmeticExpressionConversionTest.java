@@ -10,6 +10,15 @@ class ArithmeticExpressionConversionTest {
     private final MySqlToDmSqlConverter converter = new MySqlToDmSqlConverter();
 
     @Test
+    void retainsDivisionConversionInComparisonWithScriptColumn() {
+        var result = converter.convert("SELECT id FROM sample_table WHERE amount <script / 2 AND amount > 0");
+
+        assertThat(result.manualReviewRequired()).isFalse();
+        assertThat(result.convertedSql()).contains(
+                "amount <CAST(script AS DECIMAL(38,10)) / NULLIF(CAST(2 AS DECIMAL(38,10)), 0) AND amount > 0");
+    }
+
+    @Test
     void retainsFloatingPointTrigonometricDivisionByNonzeroConstants() {
         List.of(
                 "SELECT SIN(RADIANS(#{point.latitude} - t.latitude) / 2) FROM sample_geo t",
