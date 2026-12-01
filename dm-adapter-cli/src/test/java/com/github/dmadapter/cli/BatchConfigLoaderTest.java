@@ -59,6 +59,19 @@ class BatchConfigLoaderTest {
     }
 
     @Test
+    void rejectsGlobalUnixEpochHourRewrites() throws Exception {
+        Path config = tempDir.resolve("batch.yml");
+        Files.writeString(config, baseConfigWithMigration("""
+                mapperRewrites:
+                  unixEpochHour: [com.example.EventMapper.byHour]
+                """));
+
+        assertThatThrownBy(() -> new BatchConfigLoader().load(config))
+                .isInstanceOf(DmAdapterException.class)
+                .hasMessageContaining("repositories[].migration");
+    }
+
+    @Test
     void acceptsExplicitProcedureSourcesRelativeToBatchConfig() throws Exception {
         Path config = tempDir.resolve("batch.yml");
         Files.writeString(config, baseConfig("""

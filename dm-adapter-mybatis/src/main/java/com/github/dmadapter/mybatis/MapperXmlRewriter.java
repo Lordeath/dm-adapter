@@ -477,8 +477,22 @@ public class MapperXmlRewriter {
             SqlRewriteConfig rewriteConfig,
             Set<String> statementKeysToRewrite
     ) {
+        return rewrite(inputPath, reportPath, writeChanges, sqlConverter, rewriteConfig, statementKeysToRewrite,
+                Set.of());
+    }
+
+    MapperRewriteResult rewrite(
+            Path inputPath,
+            String reportPath,
+            boolean writeChanges,
+            SqlConverter sqlConverter,
+            SqlRewriteConfig rewriteConfig,
+            Set<String> statementKeysToRewrite,
+            Set<String> unixEpochHourMethods
+    ) {
         List<SqlChange> automaticConversions = new ArrayList<>();
         List<SqlChange> manualReviewItems = new ArrayList<>();
+        Set<String> matchedUnixEpochHourMethods = new LinkedHashSet<>();
         List<String> warnings = new ArrayList<>();
         List<StatementReplacement> replacements = new ArrayList<>();
         List<KeyColumnReplacement> keyColumnReplacements = new ArrayList<>();
@@ -501,7 +515,7 @@ public class MapperXmlRewriter {
                     true,
                     "Mapper XML could not be parsed safely: " + e.getMessage()
             ));
-            return new MapperRewriteResult(automaticConversions, manualReviewItems, warnings);
+            return new MapperRewriteResult(automaticConversions, manualReviewItems, warnings, matchedUnixEpochHourMethods);
         }
 
         String namespace = document.getDocumentElement() == null
@@ -585,10 +599,23 @@ public class MapperXmlRewriter {
                         ""
                 ));
             }
-            if (hasElementChild(statement) && !expandedIncludes) {
-                StatementBody statementBody = findStatementBody(sourceXml, tagName, statementId, occurrenceIndex);
+            boolean dynamic = hasElementChild(statement) && !expandedIncludes;
+            String originalBody = dynamic ? findStatementBody(sourceXml, tagName, statementId, occurrenceIndex).rawBody()
+                    : originalSql;
+            SqlConversionResult unixEpochHour = SqlConversionResult.unchanged(originalBody);
+            if (unixEpochHourMethods.contains(statementKey)) {
+                matchedUnixEpochHourMethods.add(statementKey);
+                if ("select".equals(tagName) && sqlConverter instanceof MySqlToDmSqlConverter converter) {
+                    unixEpochHour = converter.convertUnixEpochHour(originalBody);
+                }
+                if (!unixEpochHour.changed()) {
+                    manualReviewItems.add(new SqlChange(reportPath, statementKey, originalBody, originalBody, List.of(),
+                            true, "已配置 Unix 秒取小时改写，但未匹配使用固定偏移和 %k 的取小时表达式。"));
+                }
+            }
+            if (dynamic) {
                 DynamicBodyConversion aggregateConversion = convertCompleteAggregateFunctions(
-                        statementBody.rawBody(), document, namespace, sqlConverter);
+                        unixEpochHour.convertedSql(), document, namespace, sqlConverter);
                 DynamicBodyConversion dynamicBodyConversion =
                         convertDynamicXmlTextSegments(
                                 tagName,
@@ -600,10 +627,11 @@ public class MapperXmlRewriter {
                                 statement.getAttribute("keyProperty"),
                                 statement.getAttribute("keyColumn")
                         );
-                if (aggregateConversion.changed()) {
-                    List<String> rules = new ArrayList<>(aggregateConversion.appliedRules());
+                if (aggregateConversion.changed() || unixEpochHour.changed()) {
+                    List<String> rules = new ArrayList<>(unixEpochHour.appliedRules());
+                    addAppliedRules(rules, aggregateConversion.appliedRules());
                     addAppliedRules(rules, dynamicBodyConversion.appliedRules());
-                    dynamicBodyConversion = new DynamicBodyConversion(statementBody.rawBody(),
+                    dynamicBodyConversion = new DynamicBodyConversion(originalBody,
                             dynamicBodyConversion.convertedBody(), rules,
                             dynamicBodyConversion.manualReviewReasons(), true);
                 }
@@ -656,18 +684,18 @@ public class MapperXmlRewriter {
                 }
                 String convertedBody = dynamicBodyConversion.changed() && validDynamicReplacement
                         ? dynamicBodyConversion.convertedBody()
-                        : statementBody.rawBody();
+                        : originalBody;
                 if (hasResultTypeReservedColumnRisk(
                         statement,
                         convertedBody,
-                        statementBody.rawBody(),
+                        originalBody,
                         namespace,
                         reservedResultFragments
                 )) {
                     manualReviewItems.add(new SqlChange(
                             reportPath,
                             statementKey,
-                            statementBody.rawBody(),
+                            originalBody,
                             convertedBody,
                             dynamicBodyConversion.appliedRules(),
                             true,
@@ -678,12 +706,12 @@ public class MapperXmlRewriter {
             }
 
             String tableName = extractInsertTableNameLenient(originalSql);
-            String commentSafeSql = neutralizeMyBatisPlaceholdersInSqlLineComments(originalSql);
-            List<String> staticRules = new ArrayList<>();
+            String commentSafeSql = neutralizeMyBatisPlaceholdersInSqlLineComments(unixEpochHour.convertedSql());
+            List<String> staticRules = new ArrayList<>(unixEpochHour.appliedRules());
             if (expandedIncludes) {
                 staticRules.add("MYBATIS_STATIC_INCLUDE_EXPANSION");
             }
-            if (!commentSafeSql.equals(originalSql)) {
+            if (!commentSafeSql.equals(unixEpochHour.convertedSql())) {
                 staticRules.add(MYBATIS_SQL_LINE_COMMENT_PLACEHOLDER_NEUTRALIZED_RULE);
             }
             TextRewrite plainInsert = convertConfiguredInsertIgnoreToPlainInsert(
@@ -843,7 +871,7 @@ public class MapperXmlRewriter {
                     keyColumnReplacements
             );
         }
-        return new MapperRewriteResult(automaticConversions, manualReviewItems, warnings);
+        return new MapperRewriteResult(automaticConversions, manualReviewItems, warnings, matchedUnixEpochHourMethods);
     }
 
     private int statementOccurrenceIndex(Map<String, Integer> occurrences, String tagName, String statementId) {

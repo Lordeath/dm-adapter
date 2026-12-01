@@ -42,8 +42,12 @@ record BatchConfig(
             String rewriteConfig,
             Boolean sqlScriptsOnly,
             UpsertKeysConfig upsertKeys,
+            MapperRewritesConfig mapperRewrites,
             SqlConfig sql
     ) {
+    }
+
+    record MapperRewritesConfig(List<String> unixEpochHour) {
     }
 
     record UpsertKeysConfig(

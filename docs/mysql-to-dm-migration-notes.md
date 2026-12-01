@@ -247,6 +247,7 @@ ORDER BY PARA_NAME;
 - 同一个 `${...}` 日期或账期参数同时出现在 SQL 字符串字面量内外时，不能把第一次出现位置生成的带引号默认值直接复用到所有位置，否则会产生 `''2024-01-01''` 这类仅由验证器制造的语法错误。对于明确的年度首末账期参数，可在这种混合上下文中生成无引号的 `YYYYMM` 片段；其他无法确定语义的混合上下文仍应保守处理。
 - 原始 SQL 中的 MySQL 用户变量赋值（例如 `@rownum := @rownum + 1`）依赖 MySQL 特有语法及求值顺序。即使失败发生在自动参数解析之后，也应归为原始业务 SQL 问题并保留人工改写提示，不能误报为方法参数或绑定问题。
 - `@@session.time_zone` 和 `@@time_zone` 属于 MySQL 会话系统变量，按会话时区单独报告。转换 Unix 秒数时，必须同时核对业务目标时区和两侧 `FROM_UNIXTIME` 的取值范围。不同版本的 MySQL 与目标达梦可表示的时间戳上限可能不同，不能仅替换系统变量或删去 `CONVERT_TZ`。
+- Batch 可在单个仓库的 `migration.mapperRewrites.unixEpochHour` 中按 Mapper XML 方法确认 Unix 秒数输入。只改写 `DATE_FORMAT(CONVERT_TZ(FROM_UNIXTIME(列), @@session.time_zone, '固定偏移'), '%k')` 及不带 `session.` 的等价形态。达梦使用按原偏移确定的纪元时间和 `DATEADD(SECOND, ...)` 取得小时。支持 MySQL 8.0.28 起 64 位环境的整数秒范围 `0` 至 `32536771199`。`0` 秒也按固定偏移取小时，避免源 SQL 在纪元边界依赖会话时区。空值、负数和超出该范围的值返回 `NULL`。未覆盖的 MySQL 时区表达式继续报告人工确认。
 - 动态表名或动态列名缺少业务入参时，验证生成的 `ID`、`test`、空字符串等占位值只用于暴露问题，不能当作真实 SQL 兼容失败。能从 mapper 上下文推断的增强工具，不能推断的写配置或跳过。
 - 缺表、缺视图、缺函数、缺列等测试环境问题可以加入 validation ignore，但必须能从错误信息确认是测试库对象缺失，不应掩盖 mapper 语法错误。
 - 测试库表存在但 mapper 引用的列不存在，且该列名与表中唯一一个现有列仅相差一个字符时，应报告为 `ORIGINAL_SQL_COLUMN_NAME_MISMATCH` / `ORIGINAL_SQL`，提示对照源 DDL 修正原始 mapper。没有这种强相似证据的缺列仍归为 `TEST_SCHEMA_OBJECT`，避免把尚未部署到测试库的新字段误判为原始 SQL。

@@ -137,6 +137,7 @@ public class MigrateCommand implements Callable<Integer> {
     private Map<String, List<String>> batchTableKeyColumns = Map.of();
     private Map<String, List<String>> batchMethodKeyColumns = Map.of();
     private Map<String, List<List<String>>> batchMethodConflictKeyGroups = Map.of();
+    private Set<String> batchUnixEpochHourMethods = Set.of();
 
     @Override
     public Integer call() {
@@ -250,7 +251,8 @@ public class MigrateCommand implements Callable<Integer> {
                     scanResult,
                     previewContext(context),
                     sqlConverter,
-                    loadedRewriteConfig
+                    loadedRewriteConfig,
+                    batchUnixEpochHourMethods
             );
             CliLogger.info("Preview mapper XML migration completed. " + migrationResultSummary(previewMigrationResult));
             List<RewriteConfigCandidate> rewriteConfigCandidates = rewriteConfigCandidates(previewMigrationResult);
@@ -289,7 +291,8 @@ public class MigrateCommand implements Callable<Integer> {
                     scanResult,
                     context,
                     sqlConverter,
-                    rewriteConfigUpdate.rewriteConfig()
+                    rewriteConfigUpdate.rewriteConfig(),
+                    batchUnixEpochHourMethods
             );
             CliLogger.info("Mapper XML migration completed. " + migrationResultSummary(mapperMigrationResult));
             fileChanges.addAll(mapperMigrationResult.fileChanges());
@@ -939,6 +942,7 @@ public class MigrateCommand implements Callable<Integer> {
         migration.batchTableKeyColumns = request.tableKeyColumns();
         migration.batchMethodKeyColumns = request.methodKeyColumns();
         migration.batchMethodConflictKeyGroups = request.methodConflictKeyGroups();
+        migration.batchUnixEpochHourMethods = request.unixEpochHourMethods();
         migration.batchMode = true;
         int exitCode = migration.runMigration(DmValidationEnvironment.batchSilent());
         return new OfflineMigrationRun(

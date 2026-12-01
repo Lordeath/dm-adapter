@@ -61,6 +61,9 @@ final class BatchConfigLoader {
         if (config.schemaVersion() == null || config.schemaVersion() != SCHEMA_VERSION) {
             throw new DmAdapterException("Unsupported batch schemaVersion: " + config.schemaVersion());
         }
+        if (config.migrationDefaults() != null && config.migrationDefaults().mapperRewrites() != null) {
+            throw new DmAdapterException("mapperRewrites belongs under repositories[].migration.");
+        }
         warnIfLegacyTargetLengthSemanticsIsConfigured(config);
         Path baseDir = configPath.getParent() == null
                 ? Path.of("").toAbsolutePath().normalize()
@@ -218,6 +221,10 @@ final class BatchConfigLoader {
         Path preparedBindings = bindingsFile == null ? null : absoluteConfigPath(
                 baseDir, bindingsFile, "repositories[" + repository + "].migration.sql.conditionalPreparedBindings");
         Map<String, MethodKeySettings> methodKeys = resolveMethodKeys(defaults, override, repository);
+        Set<String> unixEpochHourMethods = unixEpochHourMethods(override, repository);
+        if (Boolean.TRUE.equals(scriptsOnly) && !unixEpochHourMethods.isEmpty()) {
+            throw new DmAdapterException("mapperRewrites requires Mapper migration for repository " + repository + ".");
+        }
         return new ResolvedBatchConfig.Migration(
                 value(dmDriver),
                 optionalRelativePath(mapperDir, "repositories[" + repository + "].migration.mapperDir"),
@@ -234,9 +241,26 @@ final class BatchConfigLoader {
                                 Map.Entry::getKey,
                                 entry -> entry.getValue().conflictKeyGroups()
                         )),
+                unixEpochHourMethods,
                 new ResolvedBatchConfig.Sql(mode, sqlSource, sqlOutput, preserveSql, procedureSources,
                         value(schema), value(systemSchema), preparedBindings)
         );
+    }
+
+    private Set<String> unixEpochHourMethods(BatchConfig.MigrationConfig migration, String repository) {
+        if (migration == null || migration.mapperRewrites() == null || migration.mapperRewrites().unixEpochHour() == null) {
+            return Set.of();
+        }
+        String field = "repositories[" + repository + "].migration.mapperRewrites.unixEpochHour";
+        Set<String> methods = new LinkedHashSet<>();
+        for (String method : migration.mapperRewrites().unixEpochHour()) {
+            String key = requiredText(method, field);
+            if (!key.matches("[^.\\s]+(?:\\.[^.\\s]+)+")) {
+                throw new DmAdapterException(field + " requires namespace.statementId: " + key);
+            }
+            methods.add(key);
+        }
+        return java.util.Collections.unmodifiableSet(methods);
     }
 
     private Map<String, MethodKeySettings> resolveMethodKeys(

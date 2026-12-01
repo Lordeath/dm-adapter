@@ -451,6 +451,7 @@ final class JGitBatchRepositoryRunner {
                 migration.tableKeyColumns(),
                 migration.methodKeyColumns(),
                 migration.methodConflictKeyGroups(),
+                migration.unixEpochHourMethods(),
                 sql.procedureSources(),
                 sql.schema(),
                 sql.systemSchema(),

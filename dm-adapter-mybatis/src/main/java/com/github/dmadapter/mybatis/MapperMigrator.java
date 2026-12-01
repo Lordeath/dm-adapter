@@ -14,7 +14,9 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.function.Consumer;
 
 public class MapperMigrator {
@@ -51,10 +53,21 @@ public class MapperMigrator {
             SqlConverter sqlConverter,
             SqlRewriteConfig rewriteConfig
     ) {
+        return migrate(scanResult, context, sqlConverter, rewriteConfig, Set.of());
+    }
+
+    public MapperMigrationResult migrate(
+            ProjectScanResult scanResult,
+            AdapterContext context,
+            SqlConverter sqlConverter,
+            SqlRewriteConfig rewriteConfig,
+            Set<String> unixEpochHourMethods
+    ) {
         List<FileChange> fileChanges = new ArrayList<>();
         List<SqlChange> automaticConversions = new ArrayList<>();
         List<SqlChange> manualReviewItems = new ArrayList<>();
         List<String> warnings = new ArrayList<>();
+        Set<String> missingUnixEpochHourMethods = new LinkedHashSet<>(unixEpochHourMethods);
 
         List<MapperXmlFile> mapperXmlFiles = scanResult.mapperXmlFiles();
         int total = mapperXmlFiles.size();
@@ -73,11 +86,18 @@ public class MapperMigrator {
                     target.toString(),
                     !context.dryRun(),
                     sqlConverter,
-                    rewriteConfig
+                    rewriteConfig,
+                    Set.of(),
+                    unixEpochHourMethods
             );
             automaticConversions.addAll(rewriteResult.automaticConversions());
             manualReviewItems.addAll(rewriteResult.manualReviewItems());
             warnings.addAll(rewriteResult.warnings());
+            missingUnixEpochHourMethods.removeAll(rewriteResult.matchedUnixEpochHourMethods());
+        }
+        for (String method : missingUnixEpochHourMethods) {
+            manualReviewItems.add(new SqlChange(context.projectRoot().toString(), method, "", "", List.of(), true,
+                    "已配置 Unix 秒取小时改写，但未在源 Mapper XML 找到该方法。"));
         }
         if (total > 0) {
             progress("Mapper XML migration finished. Files: " + total

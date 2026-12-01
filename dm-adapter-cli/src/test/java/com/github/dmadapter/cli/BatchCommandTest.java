@@ -56,6 +56,68 @@ class BatchCommandTest {
     }
 
     @Test
+    void unixEpochHourRewritesOnlyConfiguredMapperMethodsInTheirRepository() throws Exception {
+        RemoteFixture enabled = createRemote("enabled", false);
+        RemoteFixture unchanged = createRemote("unchanged", false);
+        RemoteFixture unmatched = createRemote("unmatched", false);
+        String sourcePath = "src/main/resources/mapper/EventMapper.xml";
+        String mapper = """
+                <mapper namespace="com.example.EventMapper">
+                    <select id="byHour">
+                        SELECT DATE_FORMAT(CONVERT_TZ(FROM_UNIXTIME(e.`event_time`),
+                            @@session.time_zone, '+8:00'), '%k') AS event_hour, COUNT(*) AS total
+                        FROM ${tableName} e
+                        WHERE e.event_time &gt;= #{startTime}
+                        <if test="enabled != null">AND e.enabled = #{enabled}</if>
+                        GROUP BY event_hour
+                    </select>
+                    <select id="negativeOffset">
+                        SELECT DATE_FORMAT(CONVERT_TZ(FROM_UNIXTIME(event_time), @@time_zone, '-03:30'), '%k')
+                        FROM sample_events
+                    </select>
+                    <select id="plain">SELECT id FROM sample_events</select>
+                </mapper>
+                """;
+        pushRemoteChange(enabled, sourcePath, mapper);
+        pushRemoteChange(unchanged, sourcePath, mapper);
+        String unchangedHead = remoteHead(unchanged.remote());
+        Path config = writeConfig(enabled, unchanged, unmatched);
+        String yaml = Files.readString(config).replace("  - name: unchanged\n", """
+                    migration:
+                      mapperRewrites:
+                        unixEpochHour:
+                          - com.example.EventMapper.byHour
+                          - com.example.EventMapper.negativeOffset
+                  - name: unchanged
+                """);
+        Files.writeString(config, yaml + """
+                    migration:
+                      mapperRewrites:
+                        unixEpochHour:
+                          - com.example.UserMapper.findAll
+                          - com.example.UserMapper.missing
+                """);
+
+        assertThat(execute(config)).isEqualTo(BatchExitCodes.MANUAL_REVIEW);
+        assertThat(readRemoteFile(enabled.remote(), sourcePath)).isEqualTo(mapper);
+        assertThat(readRemoteFile(enabled.remote(), "src/main/resources/mapper-dm/EventMapper.xml"))
+                .contains("DATEADD(SECOND, e.`event_time`, TIMESTAMP '1970-01-01 08:00:00')")
+                .contains("DATEADD(SECOND, event_time, TIMESTAMP '1969-12-31 20:30:00')")
+                .contains("AS event_hour", "FROM ${tableName}", "#{startTime}", "#{enabled}", "GROUP BY event_hour")
+                .doesNotContain("@@", "CONVERT_TZ");
+        assertThat(remoteHead(unchanged.remote())).isEqualTo(unchangedHead);
+        assertThat(remoteHead(unmatched.remote())).isEqualTo(unmatched.initialHead());
+        Path reports = latestReportDir();
+        assertThat(Files.readString(reports.resolve("enabled/dm-adapter-report.md")))
+                .contains("MYSQL_UNIX_EPOCH_HOUR_TO_DM_DATEADD");
+        assertThat(Files.readString(reports.resolve("unchanged/dm-adapter-report.md")))
+                .contains("会话时区系统变量").doesNotContain("MYSQL_UNIX_EPOCH_HOUR_TO_DM_DATEADD");
+        assertThat(Files.readString(reports.resolve("unmatched/dm-adapter-report.md")))
+                .contains("com.example.UserMapper.findAll", "未匹配使用固定偏移和 %k 的取小时表达式",
+                        "com.example.UserMapper.missing", "未在源 Mapper XML 找到该方法");
+    }
+
+    @Test
     void useStatementFailsItsRepositoryButRemainingRepositoriesContinue() throws Exception {
         RemoteFixture manual = createRemote("manual", true);
         RemoteFixture clean = createRemote("clean", false);

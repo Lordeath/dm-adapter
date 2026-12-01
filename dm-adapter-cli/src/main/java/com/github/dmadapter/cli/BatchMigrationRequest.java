@@ -5,6 +5,7 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 record BatchMigrationRequest(
         Path projectRoot,
@@ -19,6 +20,7 @@ record BatchMigrationRequest(
         Map<String, List<String>> tableKeyColumns,
         Map<String, List<String>> methodKeyColumns,
         Map<String, List<List<String>>> methodConflictKeyGroups,
+        Set<String> unixEpochHourMethods,
         List<Path> procedureSources,
         String sqlSchema,
         String systemSchema,
@@ -31,7 +33,7 @@ record BatchMigrationRequest(
             Map<String, List<List<String>>> methodConflictKeyGroups
     ) {
         this(projectRoot, reportDir, dmDriver, mapperDir, rewriteConfig, sqlRoot, sqlRootOut, preservedSqlPaths,
-                sqlScriptsOnly, tableKeyColumns, methodKeyColumns, methodConflictKeyGroups, List.of(), "", "", null);
+                sqlScriptsOnly, tableKeyColumns, methodKeyColumns, methodConflictKeyGroups, Set.of(), List.of(), "", "", null);
     }
 
     BatchMigrationRequest {

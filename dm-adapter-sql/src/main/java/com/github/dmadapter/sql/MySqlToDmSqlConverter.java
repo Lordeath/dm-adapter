@@ -6,6 +6,8 @@ import java.math.BigInteger;
 import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
@@ -19,6 +21,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 public class MySqlToDmSqlConverter implements SqlConverter {
+    public static final String MYSQL_UNIX_EPOCH_HOUR_RULE = "MYSQL_UNIX_EPOCH_HOUR_TO_DM_DATEADD";
     public static final String MYSQL_BACKTICK_IDENTIFIER_RULE = "MYSQL_BACKTICK_IDENTIFIER_TO_DM";
     public static final String UPDATE_SET_TABLE_ORDER_RULE = "UPDATE_SET_TABLE_ORDER_TO_STANDARD_UPDATE";
     public static final String MYSQL_DATE_SUB_INTERVAL_RULE = "MYSQL_DATE_SUB_INTERVAL_TO_DATEADD";
@@ -412,6 +415,16 @@ public class MySqlToDmSqlConverter implements SqlConverter {
     private static final String DM_IDENTIFIER = "(?:[A-Za-z_][A-Za-z0-9_$]*|\"[^\"]+\")";
     private static final String UPDATE_IDENTIFIER =
             "(?:[A-Za-z_][A-Za-z0-9_$]*|\"[^\"]+\"|`[^`]+`)";
+    private static final Pattern MYSQL_UNIX_EPOCH_HOUR = Pattern.compile(
+            "(?i)DATE_FORMAT\\s*\\(\\s*CONVERT_TZ\\s*\\(\\s*FROM_UNIXTIME\\s*\\(\\s*"
+                    + "(?<column>" + UPDATE_IDENTIFIER + "(?:\\s*\\.\\s*" + UPDATE_IDENTIFIER + ")?)"
+                    + "\\s*\\)\\s*,\\s*@@(?:SESSION\\s*\\.\\s*)?TIME_ZONE\\s*,\\s*"
+                    + "'(?<sign>[+-])(?<hours>[0-9]{1,2}):(?<minutes>[0-9]{2})'\\s*\\)"
+                    + "\\s*,\\s*'(?-i:%k)'\\s*\\)");
+    private static final LocalDateTime UNIX_EPOCH = LocalDateTime.of(1970, 1, 1, 0, 0);
+    private static final DateTimeFormatter TIMESTAMP_LITERAL_FORMAT =
+            DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss", Locale.ROOT);
+    private static final long MYSQL_64_BIT_MAX_UNIX_SECONDS = 32536771199L;
     private static final Pattern MYSQL_BOOLEAN_NULL_PROJECTION_PATTERN = Pattern.compile(
             "(?is)^\\s*(?<expression>"
                     + DM_IDENTIFIER
@@ -668,6 +681,41 @@ public class MySqlToDmSqlConverter implements SqlConverter {
             rules.add(MYSQL_SINGLE_ARGUMENT_CONCAT_RULE);
         }
         return SqlConversionResult.changed(sql, converted, rules);
+    }
+
+    /** Rewrites a configured Mapper expression whose input column stores Unix seconds. */
+    public SqlConversionResult convertUnixEpochHour(String sql) {
+        List<TextReplacement> replacements = new ArrayList<>();
+        Matcher matcher = MYSQL_UNIX_EPOCH_HOUR.matcher(sql);
+        for (int index = 0; index < sql.length();) {
+            int ignoredEnd = skipSqlIgnoredText(sql, index);
+            if (ignoredEnd > index) {
+                index = ignoredEnd;
+                continue;
+            }
+            if (startsKeyword(sql, index, "DATE_FORMAT") && matcher.region(index, sql.length()).lookingAt()) {
+                int qualifierEnd = skipWhitespaceBackward(sql, index);
+                int hours = Integer.parseInt(matcher.group("hours"));
+                int minutes = Integer.parseInt(matcher.group("minutes"));
+                boolean negative = matcher.group("sign").equals("-");
+                int offset = (hours * 60 + minutes) * (negative ? -1 : 1);
+                if ((qualifierEnd == 0 || sql.charAt(qualifierEnd - 1) != '.')
+                        && minutes < 60 && offset >= -(13 * 60 + 59) && offset <= 14 * 60) {
+                    String column = matcher.group("column");
+                    String epoch = UNIX_EPOCH.plusMinutes(offset).format(TIMESTAMP_LITERAL_FORMAT);
+                    String expression = "CASE WHEN " + column + " BETWEEN 0 AND " + MYSQL_64_BIT_MAX_UNIX_SECONDS
+                            + " THEN DATE_FORMAT(DATEADD(SECOND, " + column + ", TIMESTAMP '" + epoch + "'), '%k') END";
+                    replacements.add(new TextReplacement(index, matcher.end(), expression));
+                }
+                index = matcher.end();
+                continue;
+            }
+            index++;
+        }
+        GenericConversion conversion = applyTextReplacements(sql, replacements);
+        return conversion.changed()
+                ? SqlConversionResult.changed(sql, conversion.convertedSql(), List.of(MYSQL_UNIX_EPOCH_HOUR_RULE))
+                : SqlConversionResult.unchanged(sql);
     }
 
     /** Rechecks arithmetic with the complete expression, including preserved MyBatis XML nodes. */

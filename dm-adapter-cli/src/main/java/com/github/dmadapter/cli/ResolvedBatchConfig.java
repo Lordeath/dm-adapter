@@ -5,6 +5,7 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 record ResolvedBatchConfig(
         Path configPath,
@@ -51,6 +52,7 @@ record ResolvedBatchConfig(
             Map<String, List<String>> tableKeyColumns,
             Map<String, List<String>> methodKeyColumns,
             Map<String, List<List<String>>> methodConflictKeyGroups,
+            Set<String> unixEpochHourMethods,
             Sql sql
     ) {
         Migration {
