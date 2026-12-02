@@ -81,6 +81,33 @@ class ProjectDdlKeyMetadataReaderTest {
     }
 
     @Test
+    void readsDamengClusteredAndNonclusteredPrimaryKeyConstraints() throws Exception {
+        Files.writeString(tempDir.resolve("schema.sql"), """
+                CREATE TABLE "sample_schema"."sample_detail" (
+                    "sample_id" BIGINT NOT NULL,
+                    NOT CLUSTER PRIMARY KEY("sample_id")
+                );
+                CREATE TABLE sample_pair (
+                    sample_id BIGINT NOT NULL,
+                    sample_scope BIGINT NOT NULL,
+                    CONSTRAINT sample_pk CLUSTER PRIMARY KEY (sample_id, sample_scope)
+                );
+                CREATE TABLE sample_added (sample_id BIGINT NOT NULL);
+                ALTER TABLE sample_added ADD CONSTRAINT sample_added_pk
+                    NOT CLUSTER PRIMARY KEY (sample_id);
+                """);
+
+        var metadata = reader.readTableKeys(tempDir, List.of("sample_detail", "sample_pair", "sample_added"));
+
+        assertThat(metadata.get("sample_detail").primaryKeys()).extracting(TableConstraint::columns)
+                .containsExactly(List.of("sample_id"));
+        assertThat(metadata.get("sample_pair").primaryKeys()).extracting(TableConstraint::name, TableConstraint::columns)
+                .containsExactly(tuple("sample_pk", List.of("sample_id", "sample_scope")));
+        assertThat(metadata.get("sample_added").primaryKeys()).extracting(TableConstraint::name, TableConstraint::columns)
+                .containsExactly(tuple("sample_added_pk", List.of("sample_id")));
+    }
+
+    @Test
     void keepsImplicitZeroEvidenceOnlyForIntegralColumnsWithoutADefaultOrLaterChange() throws Exception {
         Files.writeString(tempDir.resolve("schema.sql"), """
                 CREATE TABLE sample_detail (

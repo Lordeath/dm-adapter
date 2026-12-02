@@ -6825,22 +6825,39 @@ public class MapperXmlRewriter {
         for (int index = 0; index < columns.size(); index++) {
             ConditionalTrimItem column = columns.get(index);
             ConditionalTrimItem value = values.get(index);
-            String name = normalizeIdentifier(column.content());
-            String parameter = simpleMyBatisParameterName(value.content());
-            if (!SIMPLE_INSERT_IDENTIFIER.matcher(column.content()).matches() || parameter.isBlank()
-                    || !column.test().equals(value.test()) || !seen.add(name)) {
+            List<String> groupColumns = splitTopLevelComma(column.content());
+            List<String> groupValues = splitTopLevelComma(value.content());
+            if (groupColumns.isEmpty() || groupColumns.size() != groupValues.size()
+                    || !column.test().equals(value.test())) {
                 return body;
             }
-            if (keys.contains(name) && !column.test().isEmpty()) {
-                if (!name.equals(implicitZeroKey) || !parameter.equals(simpleNullTestProperty(column.test()))) {
+
+            List<String> convertedColumns = new ArrayList<>();
+            boolean conditionalKey = false;
+            for (int item = 0; item < groupColumns.size(); item++) {
+                String identifier = groupColumns.get(item).strip();
+                String name = normalizeIdentifier(identifier);
+                String parameter = simpleMyBatisParameterName(groupValues.get(item).strip());
+                if (!SIMPLE_INSERT_IDENTIFIER.matcher(identifier).matches() || parameter.isBlank() || !seen.add(name)) {
                     return body;
                 }
-                columnItems.add(dmIdentifier(column.content()) + ",");
+                if (keys.contains(name) && !column.test().isEmpty()) {
+                    if (groupColumns.size() != 1 || !name.equals(implicitZeroKey)
+                            || !parameter.equals(simpleNullTestProperty(column.test()))) {
+                        return body;
+                    }
+                    conditionalKey = true;
+                }
+                convertedColumns.add(dmIdentifier(identifier));
+            }
+            String renderedColumns = String.join(", ", convertedColumns);
+            if (conditionalKey) {
+                columnItems.add(renderedColumns + ",");
                 String when = value.opening().replaceFirst("(?i)^<if\\b", "<when");
                 valueItems.add("<choose>" + when + value.content() + "</when>"
                         + "<otherwise>0</otherwise></choose>,");
             } else {
-                columnItems.add(renderTrimInsertItem(column, dmIdentifier(column.content())));
+                columnItems.add(renderTrimInsertItem(column, renderedColumns));
                 valueItems.add(renderTrimInsertItem(value, value.content()));
             }
         }

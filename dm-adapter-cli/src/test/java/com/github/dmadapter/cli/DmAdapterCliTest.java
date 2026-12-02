@@ -807,6 +807,84 @@ class DmAdapterCliTest {
     }
 
     @Test
+    void migratesGroupedTrimInsertIgnoreWithMysqlAndDamengPrimaryKeyMetadata() throws Exception {
+        writeDemoProject();
+        Path source = writeFile("src/main/resources/mapper/UserMapper.xml", """
+                <!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+                        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+                <mapper namespace="com.example.SampleMapper">
+                    <update id="insertSelective" parameterType="map">
+                        INSERT IGNORE INTO sample_detail
+                        <trim prefix="(" suffix=")" suffixOverrides=",">
+                            sample_label,
+                            <if test="id != null">sample_id,</if>
+                            <if test="amount != null">sample_amount, sample_fee, sample_net,</if>
+                            <if test="status != null">sample_status,</if>
+                        </trim>
+                        <trim prefix="VALUES (" suffix=")" suffixOverrides=",">
+                            #{label,jdbcType=VARCHAR},
+                            <if test="id != null">#{id},</if>
+                            <if test="amount != null">#{amount}, #{fee,jdbcType=DECIMAL}, #{net,jdbcType=DECIMAL},</if>
+                            <if test="status != null">#{status,jdbcType=INTEGER},</if>
+                        </trim>
+                    </update>
+                </mapper>
+                """);
+        String sourceXml = Files.readString(source);
+        writeFile("sql/init/mysql/schema.sql", """
+                CREATE TABLE sample_detail (
+                    sample_id BIGINT NOT NULL,
+                    sample_label VARCHAR(50),
+                    sample_amount DECIMAL(12,2), sample_fee DECIMAL(12,2), sample_net DECIMAL(12,2),
+                    sample_status INT DEFAULT 8,
+                    PRIMARY KEY (sample_id)
+                );
+                """);
+        writeFile("sql/init/dm/schema.sql", """
+                CREATE TABLE "sample_schema"."sample_detail" (
+                    "sample_id" BIGINT NOT NULL,
+                    "sample_label" VARCHAR(50 CHAR),
+                    "sample_amount" DECIMAL(12,2), "sample_fee" DECIMAL(12,2), "sample_net" DECIMAL(12,2),
+                    "sample_status" INT DEFAULT 8,
+                    NOT CLUSTER PRIMARY KEY("sample_id")
+                );
+                """);
+        Path rewriteConfig = writeFile("rewrite.yml", """
+                upsertKeys:
+                  tables:
+                    sample_detail:
+                      keyColumns: [sample_id]
+                """);
+
+        assertThat(execute("migrate", "--project", tempDir.toString(), "--rewrite-config", rewriteConfig.toString()))
+                .isZero();
+        assertThat(Files.readString(source)).isEqualTo(sourceXml);
+        Path output = tempDir.resolve("src/main/resources/mapper-dm/UserMapper.xml");
+        assertThat(Files.readString(output))
+                .contains("WHEN DUP_VAL_ON_INDEX THEN NULL", "<if test=\"amount != null\">sample_amount, sample_fee, sample_net,</if>")
+                .contains("<if test=\"amount != null\">#{amount}, #{fee,jdbcType=DECIMAL}, #{net,jdbcType=DECIMAL},</if>")
+                .doesNotContainIgnoringCase("INSERT IGNORE");
+
+        Configuration configuration = new Configuration();
+        try (var input = Files.newInputStream(output)) {
+            new XMLMapperBuilder(input, configuration, output.toString(), configuration.getSqlFragments()).parse();
+        }
+        var statement = configuration.getMappedStatement("com.example.SampleMapper.insertSelective");
+        var present = statement.getBoundSql(Map.of("id", 17L, "label", "item", "amount", 7, "fee", 2, "net", 5, "status", 1));
+        assertThat(present.getSql().replaceAll("\\s+", " "))
+                .matches("(?is).*\\(\\s*sample_label,\\s*sample_id,\\s*sample_amount,\\s*sample_fee,"
+                        + "\\s*sample_net,\\s*sample_status\\s*\\)\\s*VALUES\\s*\\(\\s*\\?,\\s*\\?,\\s*\\?,\\s*\\?,\\s*\\?,\\s*\\?\\s*\\).*");
+        assertThat(present.getParameterMappings()).extracting(mapping -> mapping.getProperty())
+                .containsExactly("label", "id", "amount", "fee", "net", "status");
+        var omitted = statement.getBoundSql(Map.of("label", "item", "status", 1));
+        assertThat(omitted.getSql().replaceAll("\\s+", " "))
+                .matches("(?is).*\\(\\s*sample_label,\\s*sample_id,\\s*sample_status\\s*\\)"
+                        + "\\s*VALUES\\s*\\(\\s*\\?,\\s*0,\\s*\\?\\s*\\).*");
+        assertThat(omitted.getParameterMappings()).extracting(mapping -> mapping.getProperty())
+                .containsExactly("label", "status");
+    }
+
+    @Test
     void migrateUsesExplicitRewriteConfigForUpsertMerge() throws Exception {
         writeDemoProject();
         Files.writeString(tempDir.resolve("src/main/resources/mapper/UserMapper.xml"), """

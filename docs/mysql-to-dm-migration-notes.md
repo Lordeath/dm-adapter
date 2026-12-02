@@ -238,7 +238,8 @@ ORDER BY PARA_NAME;
 - 参数类型不匹配不能按 mapper 方法加入忽略名单。应利用表字段类型和长度元数据修正自动测试参数，日期时间列不能沿用普通字符串，单字符状态列不能沿用月份等超长占位值；`validationArgs` 中与实际列类型或长度明显不兼容的旧生成值也应在运行时纠正。真正的业务枚举或无法推断的入参仍需提供正确示例，不能靠 `typeMismatchMethods` 制造全绿。
 - 达梦 `*_TAB_COLUMNS.DATA_LENGTH` 是字节长度，字符列校验必须优先使用 `CHAR_LENGTH`；在 UTF-8 等多字节字符集下把 `DATA_LENGTH` 当字符数，会放过实际超长的验证参数。已取得列元数据时，列类型和字符长度必须优先于按参数名生成的日期、月份等占位值。
 - 动态 INSERT 的列和值按逗号配对时，`#{property, jdbcType=...}`、`${...}` 占位符内部的逗号不属于 SQL 列表分隔符；若不跳过，会让后半段字段与参数错位，并生成错误的类型和长度元数据。
-- 单行 `INSERT IGNORE` 的列和值 `<trim>` 可混用固定项和成对的 `<if>` 项。可以证明冲突键及列值配对时，生成只捕获 `DUP_VAL_ON_INDEX` 的达梦匿名块。条件省略单列主键时，只有源 DDL 证明它是无显式默认值的非生成整数列，才按 MySQL `INSERT IGNORE` 的隐式默认值写入 `0`。其他条件省略冲突键的情况继续人工确认。`#{${path}.start}` 等包含片段属性的参数应整体保留，SQL 标识符改写不能进入参数名。
+- 单行 `INSERT IGNORE` 的列和值 `<trim>` 可混用固定项和成对的 `<if>` 项。每对 `<if>` 可以包含多列及对应的多个参数，要求条件相同且列值数量一致。改写保留每组条件和原绑定顺序。可以证明冲突键及列值配对时，生成只捕获 `DUP_VAL_ON_INDEX` 的达梦匿名块。条件省略单列主键时，只有源 DDL 证明它是无显式默认值的非生成整数列，才按 MySQL `INSERT IGNORE` 的隐式默认值写入 `0`。其他条件省略冲突键的情况继续人工确认。`#{${path}.start}` 等包含片段属性的参数应整体保留，SQL 标识符改写不能进入参数名。
+- 达梦 DDL 的 `CLUSTER PRIMARY KEY` 和 `NOT CLUSTER PRIMARY KEY` 由括号中的列确定主键。读取项目 DDL 时，使用实际主键列进行去重，避免 MySQL 和达梦建表定义同时存在时丢失冲突键证据。 [达梦数据定义语句](https://eco.dameng.com/document/dm/zh-cn/pm/definition-statement.html)
 - 动态 INSERT 可能用下一个 `<if>` 内容开头的逗号连接前一个可选值。此时不能再给前一个 `<if>` 补尾逗号，否则两个条件同时成立会生成 `?, ,?`；保留原前导逗号形态并继续标记动态 SQL 人工确认。`FROM table AND predicate` 这类缺少 `WHERE` 的原 XML 应归为 `ORIGINAL_XML_SYNTAX_DEFECT`，不能把 `AND` 引成别名后误报为普通达梦语法问题。
 - `${}` 动态 SQL 需要区分三类值：
   - 动态标识符，如表名、列名、schema，需要白名单配置，验证参数不能来自任意字符串。

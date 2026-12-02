@@ -32,6 +32,9 @@ final class ProjectDdlKeyMetadataReader {
     private static final Pattern ALTER_COLUMN_HEAD = Pattern.compile(
             "(?is)^(?:ADD|MODIFY|CHANGE|ALTER|DROP|RENAME)\\s+(?:COLUMN\\s+)?"
     );
+    private static final Pattern PRIMARY_KEY_HEAD = Pattern.compile(
+            "(?i)(?:(?:NOT\\s+)?CLUSTER\\s+)?PRIMARY\\s+KEY\\b"
+    );
     private static final Pattern INTEGRAL_COLUMN_TYPE = Pattern.compile(
             "(?is)^\\s*(?:TINYINT|SMALLINT|MEDIUMINT|INT|INTEGER|BIGINT)\\b"
     );
@@ -426,7 +429,7 @@ final class ProjectDdlKeyMetadataReader {
             String explicitName
     ) {
         String lower = stripSingleQuotedLiterals(definition).strip().toLowerCase(Locale.ROOT);
-        if (lower.startsWith("primary key")) {
+        if (PRIMARY_KEY_HEAD.matcher(lower).lookingAt()) {
             return columnsInFirstParentheses(definition)
                     .map(columns -> new TableConstraint(
                             explicitName.isBlank() ? "PRIMARY" : explicitName,
@@ -528,7 +531,7 @@ final class ProjectDdlKeyMetadataReader {
 
     private Optional<TableConstraint> parseTableConstraint(String tableName, String definition) {
         String lower = stripSingleQuotedLiterals(definition).strip().toLowerCase(Locale.ROOT);
-        if (lower.startsWith("primary key")) {
+        if (PRIMARY_KEY_HEAD.matcher(lower).lookingAt()) {
             return columnsInFirstParentheses(definition)
                     .map(columns -> new TableConstraint(
                             "PRIMARY",
@@ -548,7 +551,7 @@ final class ProjectDdlKeyMetadataReader {
         }
         String rest = definition.substring(constraintName.end()).stripLeading();
         String restLower = stripSingleQuotedLiterals(rest).toLowerCase(Locale.ROOT);
-        if (restLower.startsWith("primary key")) {
+        if (PRIMARY_KEY_HEAD.matcher(restLower).lookingAt()) {
             return columnsInFirstParentheses(rest)
                     .map(columns -> new TableConstraint(
                             constraintName.value(),
@@ -591,6 +594,9 @@ final class ProjectDdlKeyMetadataReader {
     }
 
     private Optional<TableConstraint> parseColumnConstraint(String tableName, String definition) {
+        if (PRIMARY_KEY_HEAD.matcher(definition).lookingAt()) {
+            return Optional.empty();
+        }
         IdentifierToken column = identifierAt(definition, 0);
         if (column == null || isConstraintKeyword(column.value())) {
             return Optional.empty();

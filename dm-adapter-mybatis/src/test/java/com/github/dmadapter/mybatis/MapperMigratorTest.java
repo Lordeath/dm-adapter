@@ -1561,6 +1561,44 @@ class MapperMigratorTest {
     }
 
     @Test
+    void retainsGroupedTrimInsertIgnoreWhenConditionsOrItemCountsDiffer() throws Exception {
+        List<String> valueGroups = List.of(
+                "<if test=\"amount != null\">#{amount},</if>",
+                "<if test=\"fee != null\">#{amount}, #{fee,jdbcType=DECIMAL},</if>"
+        );
+        for (int index = 0; index < valueGroups.size(); index++) {
+            String mapperName = "SampleMapper" + index + ".xml";
+            String mapperPath = "mapper/" + mapperName;
+            Path mapper = writeFile("src/main/resources/" + mapperPath, """
+                    <mapper namespace="com.example.SampleMapper">
+                        <insert id="insertSelective">
+                            INSERT IGNORE INTO sample_detail
+                            <trim prefix="(" suffix=")" suffixOverrides=",">
+                                sample_id,
+                                <if test="amount != null">sample_amount, sample_fee,</if>
+                            </trim>
+                            <trim prefix="VALUES (" suffix=")" suffixOverrides=",">
+                                #{id},
+                                %s
+                            </trim>
+                        </insert>
+                    </mapper>
+                    """.formatted(valueGroups.get(index)));
+            var scan = new ProjectScanResult(true, true, true, false, "",
+                    List.of(new MapperXmlFile(mapper.toString(), mapperPath)), List.of());
+
+            var result = new MapperMigrator().migrate(scan, AdapterContext.builder(tempDir).build(),
+                    new MySqlToDmSqlConverter(), new SqlRewriteConfig(Map.of("sample_detail", List.of("sample_id")), Map.of()));
+
+            assertThat(result.automaticConversions()).isEmpty();
+            assertThat(result.manualReviewItems()).singleElement()
+                    .satisfies(item -> assertThat(item.reason()).contains("INSERT IGNORE"));
+            assertThat(Files.readString(tempDir.resolve("src/main/resources/mapper-dm/" + mapperName)))
+                    .isEqualTo(Files.readString(mapper));
+        }
+    }
+
+    @Test
     void migrationRewritesConditionalTrimOnDuplicateKeyUpdateToMerge() throws Exception {
         String originalXml = """
                 <?xml version="1.0" encoding="UTF-8"?>
