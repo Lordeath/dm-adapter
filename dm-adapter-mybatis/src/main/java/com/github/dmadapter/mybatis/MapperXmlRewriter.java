@@ -376,7 +376,7 @@ public class MapperXmlRewriter {
                     + ")?"
                     + ")\\s*"
     );
-    private static final Pattern DYNAMIC_INSERT_SELECT_PREFIX_PATTERN = Pattern.compile(
+    private static final Pattern DYNAMIC_INSERT_PREFIX_PATTERN = Pattern.compile(
             "(?is)^(?<leading>\\s*)insert\\s+(?<ignore>ignore\\s+)?into\\s+"
                     + "(?<table>"
                     + DM_IDENTIFIER
@@ -425,6 +425,15 @@ public class MapperXmlRewriter {
     );
     private static final Pattern SIMPLE_MYBATIS_PARAMETER_PATTERN = Pattern.compile(
             "(?is)^#\\{\\s*([A-Za-z_][A-Za-z0-9_$.]*)\\s*(?:,[^}]*)?}$"
+    );
+    private static final Pattern INSERT_BIND_WITH_INTEGER_DEFAULT = Pattern.compile(
+            "(?is)IFNULL\\s*\\(\\s*(?<parameter>#\\{[^{}]+})\\s*,\\s*[+-]?\\d+\\s*\\)"
+    );
+    private static final Pattern FILL_EMPTY_INSERT_SELECT_UPDATE = Pattern.compile(
+            "(?is)(?<target>" + SIMPLE_INSERT_IDENTIFIER.pattern() + ")\\s*=\\s*CASE\\s+WHEN\\s+"
+                    + "(?<nullColumn>" + SIMPLE_INSERT_IDENTIFIER.pattern() + ")\\s+IS\\s+NULL\\s+OR\\s+LENGTH\\s*\\(\\s*"
+                    + "(?<lengthColumn>" + SIMPLE_INSERT_IDENTIFIER.pattern() + ")\\s*\\)\\s*=\\s*0\\s+THEN\\s+"
+                    + "(?<parameter>#\\{[^{}]+})\\s+ELSE\\s+(?<otherwise>" + SIMPLE_INSERT_IDENTIFIER.pattern() + ")\\s+END"
     );
     private static final Pattern GROUP_CONCAT_MAPPED_CASE_PATTERN = Pattern.compile(
             "(?is)GROUP_CONCAT\\s*\\(\\s*DISTINCT\\s+(?<value>CASE\\s+WHEN\\s*"
@@ -2182,6 +2191,7 @@ public class MapperXmlRewriter {
         if (!containsMysqlInsertIgnore(rewrittenBody)) {
             manualReviewReasons.removeIf(this::isMysqlInsertIgnoreManualReviewReason);
         }
+        refineDynamicInsertReviewReasons(rewrittenBody, statementKey, rewriteConfig, manualReviewReasons);
         if (appliedRules.contains(MYBATIS_DYNAMIC_UPDATE_JOIN_TO_DM_UPDATE_FROM_RULE)) {
             manualReviewReasons.removeIf(this::isMysqlUpdateJoinManualReviewReason);
         }
@@ -2409,6 +2419,9 @@ public class MapperXmlRewriter {
         }
 
         String selectiveInsert = convertMixedTrimInsertIgnore(converted, statementKey, rewriteConfig);
+        if (selectiveInsert.equals(converted) && !useGeneratedKeys) {
+            selectiveInsert = convertConditionalValuesInsertIgnore(converted, statementKey, rewriteConfig);
+        }
         if (!selectiveInsert.equals(converted)) {
             appliedRules.add(MYBATIS_SELECTIVE_INSERT_IGNORE_TO_DM_BLOCK_RULE);
             converted = selectiveInsert;
@@ -3498,6 +3511,44 @@ public class MapperXmlRewriter {
 
     private boolean isMysqlInsertIgnoreManualReviewReason(String reason) {
         return reason != null && reason.contains("INSERT IGNORE");
+    }
+
+    private void refineDynamicInsertReviewReasons(
+            String body, String statementKey, SqlRewriteConfig config, List<String> reasons
+    ) {
+        String ignoreKeyReason = "INSERT IGNORE requires configured keyColumns for safe Dameng MERGE rewrite.";
+        if (reasons.stream().noneMatch(reason -> reason.equals(ignoreKeyReason) || isUnparsedInsertSelectReason(reason))) {
+            return;
+        }
+        Matcher insert = DYNAMIC_INSERT_PREFIX_PATTERN.matcher(body);
+        if (!insert.find()) {
+            return;
+        }
+        String table = insert.group("table");
+        List<String> keys = config.keyColumnsFor(statementKey, table);
+        if (keys.isEmpty()) {
+            return;
+        }
+        int open = skipWhitespace(body, insert.end());
+        int close = open < body.length() && body.charAt(open) == '(' ? findMatchingParen(body, open) : -1;
+        if (close < 0) {
+            return;
+        }
+        int source = skipWhitespace(body, close + 1);
+        if (insert.group("ignore") != null && isKeywordAt(body, source, "VALUES")
+                && reasons.removeIf(ignoreKeyReason::equals)) {
+            reasons.add("INSERT IGNORE 表 `" + table + "` 已配置冲突键 " + keys
+                    + "，但动态列和值或各分支的冲突键超出安全转换范围。");
+        } else if (isKeywordAt(body, source, "SELECT") && containsMysqlOnDuplicateKeyUpdate(body)
+                && reasons.removeIf(this::isUnparsedInsertSelectReason)) {
+            reasons.add(MySqlToDmSqlConverter.UNSUPPORTED_INSERT_SELECT_UPSERT + "：表 `" + table
+                    + "` 已配置冲突键 " + keys + "，但 SELECT 投影或冲突更新表达式超出安全转换范围。");
+        }
+    }
+
+    private boolean isUnparsedInsertSelectReason(String reason) {
+        return reason.startsWith(MySqlToDmSqlConverter.UNSUPPORTED_INSERT_SELECT_UPSERT)
+                || reason.startsWith(MySqlToDmSqlConverter.MISSING_UPSERT_KEY_COLUMNS);
     }
 
     private boolean isUserVariableNamePart(char value) {
@@ -6792,6 +6843,98 @@ public class MapperXmlRewriter {
         return wrapper == null ? converted : wrapper.wrap(converted);
     }
 
+    private String convertConditionalValuesInsertIgnore(String body, String statementKey, SqlRewriteConfig config) {
+        Matcher insert = DYNAMIC_INSERT_PREFIX_PATTERN.matcher(body);
+        if (!insert.find() || insert.group("ignore") == null) {
+            return body;
+        }
+        int columnOpen = skipWhitespace(body, insert.end());
+        int columnClose = columnOpen < body.length() && body.charAt(columnOpen) == '('
+                ? findMatchingParen(body, columnOpen) : -1;
+        if (columnClose < 0) {
+            return body;
+        }
+        int values = skipWhitespace(body, columnClose + 1);
+        if (!isKeywordAt(body, values, "VALUES")) {
+            return body;
+        }
+        int valueOpen = skipWhitespace(body, values + "VALUES".length());
+        int valueClose = valueOpen < body.length() && body.charAt(valueOpen) == '('
+                ? findMatchingParen(body, valueOpen) : -1;
+        if (valueClose < 0 || !body.substring(valueClose + 1).matches("\\s*;?\\s*")) {
+            return body;
+        }
+        String table = insert.group("table");
+        Set<String> keys = new LinkedHashSet<>(normalizeIdentifiers(config.keyColumnsFor(statementKey, table)));
+        config.conflictKeyGroupsFor(statementKey).forEach(group -> keys.addAll(normalizeIdentifiers(group)));
+        List<ConditionalTrimItem> columns = leadingCommaInsertItems(body.substring(columnOpen + 1, columnClose));
+        List<ConditionalTrimItem> parameters = leadingCommaInsertItems(body.substring(valueOpen + 1, valueClose));
+        if (keys.isEmpty() || columns.size() != parameters.size()
+                || columns.stream().noneMatch(column -> !column.test().isEmpty())) {
+            return body;
+        }
+        Set<String> seen = new LinkedHashSet<>();
+        for (int index = 0; index < columns.size(); index++) {
+            var column = columns.get(index);
+            var parameter = parameters.get(index);
+            List<String> names = splitTopLevelComma(column.content());
+            List<String> expressions = splitTopLevelComma(parameter.content());
+            if (names.isEmpty() || names.size() != expressions.size() || !column.test().equals(parameter.test())) {
+                return body;
+            }
+            for (int item = 0; item < names.size(); item++) {
+                String identifier = names.get(item).strip();
+                String name = normalizeIdentifier(identifier);
+                if (!SIMPLE_INSERT_IDENTIFIER.matcher(identifier).matches() || !seen.add(name)
+                        || (!column.test().isEmpty() && keys.contains(name))
+                        || !supportedConditionalInsertValue(expressions.get(item).strip())) {
+                    return body;
+                }
+            }
+        }
+        if (!seen.containsAll(keys)) {
+            return body;
+        }
+        String leading = insert.group("leading");
+        String indent = indentationOfLastLine(leading);
+        return leading + "BEGIN\n" + indent + "    INSERT INTO "
+                + body.substring(insert.start("table"), valueClose + 1) + ";\n"
+                + indent + "EXCEPTION\n" + indent + "    WHEN DUP_VAL_ON_INDEX THEN NULL;\n"
+                + indent + "END;" + body.substring(valueClose + 1).replaceFirst("^\\s*;", "");
+    }
+
+    private List<ConditionalTrimItem> leadingCommaInsertItems(String body) {
+        List<ConditionalTrimItem> items = new ArrayList<>();
+        int tag = body.indexOf('<');
+        String fixed = (tag < 0 ? body : body.substring(0, tag)).strip();
+        if (fixed.endsWith(",") || !addFixedTrimItems(items, fixed) || items.isEmpty()) {
+            return List.of();
+        }
+        while (tag >= 0 && tag < body.length()) {
+            XmlElementRange element = readXmlElementAt(body, tag);
+            if (element == null || !"if".equalsIgnoreCase(element.name())) {
+                return List.of();
+            }
+            String opening = body.substring(element.start(), element.openingEnd());
+            String test = defaultString(xmlAttribute(opening, "test")).strip();
+            String content = body.substring(element.openingEnd(), element.closingStart()).strip();
+            if (test.isEmpty() || !content.startsWith(",") || content.indexOf('<') >= 0) {
+                return List.of();
+            }
+            items.add(new ConditionalTrimItem(opening, test, content.substring(1).strip()));
+            tag = skipWhitespace(body, element.end());
+        }
+        return items;
+    }
+
+    private boolean supportedConditionalInsertValue(String expression) {
+        if (!simpleMyBatisParameterName(expression).isBlank()) {
+            return true;
+        }
+        Matcher defaulted = INSERT_BIND_WITH_INTEGER_DEFAULT.matcher(expression);
+        return defaulted.matches() && !simpleMyBatisParameterName(defaulted.group("parameter")).isBlank();
+    }
+
     private String convertMixedTrimInsertIgnore(String body, String statementKey, SqlRewriteConfig config) {
         Matcher insert = INSERT_IGNORE_TRIM_COLUMNS_VALUES_PATTERN.matcher(body);
         if (!insert.matches() || !SIMPLE_INSERT_IDENTIFIER.matcher(insert.group("table")).matches()) {
@@ -7046,7 +7189,7 @@ public class MapperXmlRewriter {
             String statementKey,
             SqlRewriteConfig rewriteConfig
     ) {
-        Matcher prefix = DYNAMIC_INSERT_SELECT_PREFIX_PATTERN.matcher(body);
+        Matcher prefix = DYNAMIC_INSERT_PREFIX_PATTERN.matcher(body);
         if (!prefix.find()) {
             return body;
         }
@@ -7114,8 +7257,11 @@ public class MapperXmlRewriter {
         String mergeUpdates = updateClause.isBlank()
                 ? ""
                 : convertDynamicValuesAssignmentsForMerge(updateClause);
-        if (!updateClause.isBlank() && mergeUpdates == null) {
-            return body;
+        if (mergeUpdates == null) {
+            mergeUpdates = convertFillEmptyInsertSelectUpdate(updateClause, columnList, selectList, keyColumns);
+            if (mergeUpdates == null) {
+                return body;
+            }
         }
 
         String leading = prefix.group("leading");
@@ -7178,6 +7324,37 @@ public class MapperXmlRewriter {
                 .append("END;")
                 .append(body.substring(statementEnd));
         return converted.toString();
+    }
+
+    private String convertFillEmptyInsertSelectUpdate(
+            String updateClause, String columnList, String selectList, List<String> keyColumns
+    ) {
+        Matcher update = FILL_EMPTY_INSERT_SELECT_UPDATE.matcher(updateClause.strip());
+        if (!update.matches()) {
+            return null;
+        }
+        String target = update.group("target");
+        String name = normalizeIdentifier(target);
+        if (!name.equals(normalizeIdentifier(update.group("nullColumn")))
+                || !name.equals(normalizeIdentifier(update.group("lengthColumn")))
+                || !name.equals(normalizeIdentifier(update.group("otherwise")))
+                || normalizeIdentifiers(keyColumns).contains(name)) {
+            return null;
+        }
+        List<String> columns = splitTopLevelComma(columnList).stream().map(String::strip).toList();
+        List<String> names = normalizeIdentifiers(columns);
+        int targetIndex = names.indexOf(name);
+        String parameter = update.group("parameter");
+        if (targetIndex < 0 || new LinkedHashSet<>(names).size() != columns.size()
+                || columns.stream().anyMatch(column -> !SIMPLE_INSERT_IDENTIFIER.matcher(column).matches())
+                || !names.containsAll(normalizeIdentifiers(keyColumns))
+                || simpleMyBatisParameterName(parameter).isBlank()
+                || !parameter.equals(splitTopLevelComma(selectList).get(targetIndex).strip())) {
+            return null;
+        }
+        String existing = "t." + target;
+        return existing + " = CASE WHEN " + existing + " IS NULL OR LENGTH(" + existing + ") = 0 THEN "
+                + parameter + " ELSE " + existing + " END";
     }
 
     private String aliasDynamicSelectProjection(String columnList, String selectList) {
