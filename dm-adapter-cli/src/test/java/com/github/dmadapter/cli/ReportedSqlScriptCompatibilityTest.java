@@ -25,6 +25,82 @@ class ReportedSqlScriptCompatibilityTest {
     Path root;
 
     @Test
+    void convertsGuardedDuplicateKeyHandlerAndItsOneTimeCall() throws Exception {
+        Converted converted = migrate("""
+                CREATE TABLE sample_default (scope_id INT, item_id INT, payload MEDIUMTEXT NOT NULL,
+                    created_at DATETIME NOT NULL, PRIMARY KEY (scope_id, item_id));
+                DROP PROCEDURE IF EXISTS sample_seed_default;
+                DELIMITER $$
+                CREATE PROCEDURE sample_seed_default()
+                BEGIN
+                    -- Keep the winning insert if another session inserted the row.
+                    DECLARE CONTINUE HANDLER FOR 1062 BEGIN /* duplicate only */ END;
+                    IF NOT EXISTS (
+                        SELECT 1 FROM sample_default WHERE scope_id = 0 AND item_id = 1
+                    ) THEN
+                        INSERT INTO sample_default (scope_id, item_id, payload, created_at)
+                        VALUES (0, 1, 'sample; it''s a default', NOW());
+                    END IF;
+                END$$
+                DELIMITER ;
+                CALL sample_seed_default();
+                DROP PROCEDURE IF EXISTS sample_seed_default;
+                """, "sample_defaults.sql");
+
+        assertFullyConverted(converted);
+        assertThat(converted.report().files()).singleElement().satisfies(file ->
+                assertThat(file.appliedRules()).contains(
+                        SqlScriptMigrator.MYSQL_PROCEDURE_DUPLICATE_KEY_HANDLER_TO_DM_BLOCK_RULE,
+                        SqlScriptMigrator.DM_TRANSIENT_PROCEDURE_TO_ANONYMOUS_BLOCK_RULE));
+        assertThat(SqlScriptParser.statements(converted.sql())).hasSize(2);
+        assertThat(converted.sql()).containsSubsequence(
+                        "-- Keep the winning insert",
+                        "/* duplicate only */",
+                        "SELECT COUNT(*) INTO dm_adapter_exists FROM sample_default WHERE scope_id = 0 AND item_id = 1",
+                        "IF dm_adapter_exists = 0 THEN",
+                        "BEGIN",
+                        "INSERT INTO sample_default (scope_id, item_id, payload, created_at)",
+                        "VALUES (0, 1, 'sample; it''s a default', NOW());",
+                        "EXCEPTION",
+                        "WHEN DUP_VAL_ON_INDEX THEN NULL;",
+                        "END;",
+                        "END IF;")
+                .doesNotContain("DECLARE CONTINUE HANDLER", "WHEN OTHERS", "CALL sample_seed_default");
+    }
+
+    @Test
+    void retainsDuplicateKeyHandlersWhenTheGuardOrInsertScopeIsUncertain() throws Exception {
+        String procedure = """
+                CREATE PROCEDURE sample_seed_default()
+                BEGIN
+                    DECLARE CONTINUE HANDLER FOR 1062 BEGIN END;
+                    IF NOT EXISTS (SELECT 1 FROM sample_default WHERE id = 1) THEN
+                        INSERT INTO sample_default (id) VALUES (1);
+                    END IF;
+                END
+                """;
+        for (String unsupported : List.of(
+                procedure.replace("BEGIN END;", "BEGIN SET @sample_flag = 1; END;"),
+                procedure.replace("HANDLER FOR 1062", "HANDLER /* duplicate only */ FOR 1048"),
+                procedure.replace("BEGIN END;", "BEGIN /*! SET @sample_flag = 1; */ END;"),
+                procedure.replace("IF NOT EXISTS", "IF /* sample guard */ NOT EXISTS"),
+                procedure.replace("WHERE id = 1", "WHERE id = sample_function()"),
+                procedure.replace("FROM sample_default", "FROM other_defaults"),
+                procedure.replace("VALUES (1);", "VALUES (1), (2);"),
+                procedure.replace("VALUES (1);", "VALUES (1);\n        INSERT INTO sample_log (id) VALUES (1);"),
+                procedure.replace("END IF;", "END IF;\n    CALL sample_followup();"))) {
+            Converted converted = migrate(unsupported + "/\nCALL sample_seed_default();\n",
+                    "sample_defaults.sql");
+            assertThat(converted.report().manualReviewItems())
+                    .extracting(SqlScriptManualReviewItem::reason)
+                    .hasSize(2)
+                    .allMatch(reason -> reason.contains("HANDLER") || reason.contains("sample_seed_default"));
+            assertThat(converted.sql()).contains(unsupported.strip())
+                    .doesNotContain("DUP_VAL_ON_INDEX");
+        }
+    }
+
+    @Test
     void convertsColumnChangesOnlyWhenTheGuardAndDdlUseTheSameSchema() throws Exception {
         String original = """
                 DELIMITER $$

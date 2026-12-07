@@ -126,6 +126,8 @@ class SqlScriptMigrator {
             "MYSQL_PROCEDURE_CURSOR_HANDLER_TO_LOOP";
     static final String MYSQL_PROCEDURE_SQL_EXCEPTION_HANDLER_TO_DM_BLOCK_RULE =
             "MYSQL_PROCEDURE_SQL_EXCEPTION_HANDLER_TO_DM_BLOCK";
+    static final String MYSQL_PROCEDURE_DUPLICATE_KEY_HANDLER_TO_DM_BLOCK_RULE =
+            "MYSQL_PROCEDURE_DUPLICATE_KEY_HANDLER_TO_DM_BLOCK";
     static final String MYSQL_PROCEDURE_START_TRANSACTION_TO_DM_RULE =
             "MYSQL_PROCEDURE_START_TRANSACTION_TO_DM";
     static final String MYSQL_PROCEDURE_DYNAMIC_PREPARE_TO_EXECUTE_IMMEDIATE_RULE =
@@ -421,6 +423,19 @@ class SqlScriptMigrator {
             "(?is)\\bDECLARE\\s+EXIT\\s+HANDLER\\s+FOR\\s+SQLEXCEPTION\\s*"
                     + "BEGIN\\b(?<body>.*?)\\bRESIGNAL\\s*;\\s*END\\s*;"
     );
+    private static final String LITERAL_EQUALITY_PREDICATE = "(?:" + SQL_SIMPLE_IDENTIFIER_TOKEN
+            + ")\\s*=\\s*(?:[+-]?\\d++|'(?:''|\\\\.|[^'\\\\]++)*+')";
+    private static final Pattern MYSQL_DUPLICATE_KEY_GUARDED_INSERT = Pattern.compile(
+            "(?is)\\s*(?<handler>DECLARE\\s+CONTINUE\\s+HANDLER\\s+FOR\\s+1062\\s+BEGIN\\s+END\\s*;)\\s*"
+                    + "(?<guard>IF\\s+NOT\\s+EXISTS\\s*\\(\\s*SELECT\\s+1\\s+FROM\\s+(?<source>"
+                    + SQL_OBJECT_IDENTIFIER_TOKEN + ")\\s+WHERE\\s+" + LITERAL_EQUALITY_PREDICATE
+                    + "(?:\\s+AND\\s+" + LITERAL_EQUALITY_PREDICATE + ")*+\\s*\\)\\s*THEN)\\s+"
+                    + "(?<insert>INSERT)\\s+INTO\\s+(?<target>" + SQL_OBJECT_IDENTIFIER_TOKEN + ")"
+                    + "\\s*\\(\\s*(?<columns>(?:" + SQL_SIMPLE_IDENTIFIER_TOKEN + ")"
+                    + "(?:\\s*,\\s*(?:" + SQL_SIMPLE_IDENTIFIER_TOKEN + "))*+)\\s*\\)\\s*VALUES\\s*(?=\\()"
+    );
+    private static final Pattern GUARDED_INSERT_PROCEDURE_END =
+            Pattern.compile("(?is);\\s*END\\s+IF\\s*;\\s*END\\s*;?\\s*");
     private static final Pattern CONVERTED_SIMPLE_DATE_END_TRIGGER_PATTERN = Pattern.compile(
             "(?is)^\\s*CREATE\\s+OR\\s+REPLACE\\s+TRIGGER\\s+" + SQL_IDENTIFIER_TOKEN + "\\s+"
                     + "BEFORE\\s+(?:INSERT|UPDATE)\\s+ON\\s+" + SQL_IDENTIFIER_TOKEN + "\\s+"
@@ -616,7 +631,7 @@ class SqlScriptMigrator {
             new TextReplacement(Pattern.compile("(?is)\\bcharacter_maximum_length\\b"), "CHAR_LENGTH")
     );
     private static final Pattern MYSQL_DECLARE_HANDLER_MANUAL_REVIEW_PATTERN = Pattern.compile(
-            "(?is)\\bDECLARE\\s+.+?\\s+HANDLER\\s+FOR\\b"
+            "(?is)\\bDECLARE\\s+(?:CONTINUE|EXIT|UNDO)\\s+HANDLER\\s+FOR\\b"
     );
     private static final Pattern MYSQL_SIGNAL_MANUAL_REVIEW_PATTERN =
             Pattern.compile("(?is)\\bSIGNAL\\s+SQLSTATE\\b");
@@ -8211,6 +8226,12 @@ class SqlScriptMigrator {
         if (!procedureSql.equals(converted)) {
             converted = procedureSql;
             rules.add(MYSQL_CREATE_PROCEDURE_TO_DM_RULE);
+
+            String duplicateKeyHandlerSql = convertMysqlDuplicateKeyHandler(converted);
+            if (!duplicateKeyHandlerSql.equals(converted)) {
+                converted = duplicateKeyHandlerSql;
+                rules.add(MYSQL_PROCEDURE_DUPLICATE_KEY_HANDLER_TO_DM_BLOCK_RULE);
+            }
         }
 
         String functionSql = convertCreateFunctionHeader(converted);
@@ -11710,6 +11731,56 @@ class SqlScriptMigrator {
                 )
         ));
         return converted;
+    }
+
+    private String convertMysqlDuplicateKeyHandler(String sql) {
+        if (!sql.contains("1062") || !hasEmptyProcedureParameters(sql)
+                || (sql.contains("/*!") && extractSqlComments(sql).contains("/*!"))) {
+            return sql;
+        }
+        int begin = firstProcedureBegin(sql);
+        if (begin < 0) {
+            return sql;
+        }
+        // Match the whole routine body so only the INSERT can reach the duplicate-key handler.
+        String searchable = removeSqlCommentsPreservingLineBreaks(sql);
+        Matcher prefix = MYSQL_DUPLICATE_KEY_GUARDED_INSERT.matcher(searchable)
+                .region(begin + "BEGIN".length(), searchable.length());
+        if (!prefix.lookingAt()
+                || !prefix.group("guard").equals(sql.substring(prefix.start("guard"), prefix.end("guard")))
+                || !tableKey(prefix.group("source"), "").equals(tableKey(prefix.group("target"), ""))) {
+            return sql;
+        }
+        int valuesOpen = prefix.end();
+        int valuesClose = findMatchingParen(searchable, valuesOpen);
+        if (valuesClose < 0) {
+            return sql;
+        }
+        int semicolon = skipWhitespace(searchable, valuesClose + 1);
+        if (!GUARDED_INSERT_PROCEDURE_END.matcher(searchable).region(semicolon, searchable.length()).matches()
+                || findStatementTerminator(searchable, valuesOpen) != semicolon) {
+            return sql;
+        }
+        List<String> values = splitTopLevelComma(searchable.substring(valuesOpen + 1, valuesClose));
+        if (values.size() != splitTopLevelComma(prefix.group("columns")).size()
+                || values.stream().anyMatch(String::isBlank)) {
+            return sql;
+        }
+
+        int insert = prefix.start("insert");
+        String indent = lineIndentBefore(sql, insert);
+        String handler = sql.substring(prefix.start("handler"), prefix.end("handler"));
+        String comments = extractSqlComments(handler).strip();
+        String handlerReplacement = comments.isEmpty() ? "" : comments + "\n";
+        return sql.substring(0, prefix.start("handler"))
+                + handlerReplacement
+                + sql.substring(prefix.end("handler"), insert)
+                + "BEGIN\n"
+                + indent + "    " + sql.substring(insert, semicolon + 1) + "\n"
+                + indent + "EXCEPTION\n"
+                + indent + "    WHEN DUP_VAL_ON_INDEX THEN NULL;\n"
+                + indent + "END;"
+                + sql.substring(semicolon + 1);
     }
 
     private String convertMysqlSqlExceptionContinueHandler(String sql) {
@@ -19150,10 +19221,11 @@ class SqlScriptMigrator {
         }
         boolean containsHandler = containsKeywordOutsideIgnoredText(searchableSql, "HANDLER");
         for (Map.Entry<Pattern, String> entry : MANUAL_REVIEW_PATTERNS.entrySet()) {
-            if (entry.getKey() == MYSQL_DECLARE_HANDLER_MANUAL_REVIEW_PATTERN && !containsHandler) {
+            boolean handlerPattern = entry.getKey() == MYSQL_DECLARE_HANDLER_MANUAL_REVIEW_PATTERN;
+            if (handlerPattern && !containsHandler) {
                 continue;
             }
-            if (entry.getKey().matcher(sql).find()) {
+            if (entry.getKey().matcher(handlerPattern ? searchableSql : sql).find()) {
                 return entry.getValue();
             }
         }
