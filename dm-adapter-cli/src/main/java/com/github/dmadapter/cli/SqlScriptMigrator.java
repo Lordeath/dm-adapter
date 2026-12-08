@@ -130,6 +130,8 @@ class SqlScriptMigrator {
             "MYSQL_PROCEDURE_DUPLICATE_KEY_HANDLER_TO_DM_BLOCK";
     static final String MYSQL_PROCEDURE_START_TRANSACTION_TO_DM_RULE =
             "MYSQL_PROCEDURE_START_TRANSACTION_TO_DM";
+    static final String MYSQL_PROCEDURE_INSERT_ROW_COUNT_TO_DM_RULE =
+            "MYSQL_PROCEDURE_INSERT_ROW_COUNT_TO_DM";
     static final String MYSQL_PROCEDURE_DYNAMIC_PREPARE_TO_EXECUTE_IMMEDIATE_RULE =
             "MYSQL_PROCEDURE_DYNAMIC_PREPARE_TO_EXECUTE_IMMEDIATE";
     static final String MYSQL_PROCEDURE_SIGNAL_TO_RAISE_APPLICATION_ERROR_RULE =
@@ -280,6 +282,9 @@ class SqlScriptMigrator {
                     + "(?=\\s|\\)|;)"
     );
     private static final String SQL_SIMPLE_IDENTIFIER_TOKEN = "`[^`]+`|\"[^\"]+\"|[A-Za-z_][A-Za-z0-9_$]*";
+    private static final Pattern PROCEDURE_ROW_COUNT_ASSIGNMENT_PATTERN = Pattern.compile(
+            "(?i)(?:" + SQL_SIMPLE_IDENTIFIER_TOKEN + ")\\s*:=\\s*(ROW_COUNT\\s*\\(\\s*\\))"
+    );
     private static final String SQL_OBJECT_IDENTIFIER_TOKEN =
             "(?:" + SQL_SIMPLE_IDENTIFIER_TOKEN + ")(?:\\s*\\.\\s*(?:" + SQL_SIMPLE_IDENTIFIER_TOKEN + "))?";
     private static final String SQL_IDENTIFIER_TOKEN = "`[^`]+`|\"[^\"]+\"|[^\\s(]+";
@@ -8614,6 +8619,12 @@ class SqlScriptMigrator {
             rules.add(MYSQL_PROCEDURE_START_TRANSACTION_TO_DM_RULE);
         }
 
+        String insertedRowCountSql = convertMysqlProcedureInsertedRowCount(converted);
+        if (!insertedRowCountSql.equals(converted)) {
+            converted = insertedRowCountSql;
+            rules.add(MYSQL_PROCEDURE_INSERT_ROW_COUNT_TO_DM_RULE);
+        }
+
         return new SafeRuleConversion(
                 converted,
                 !rules.isEmpty(),
@@ -11889,6 +11900,37 @@ class SqlScriptMigrator {
             cursor = start.start();
         }
         return cursor == 0 ? sql : converted.append(sql.substring(cursor)).toString();
+    }
+
+    private String convertMysqlProcedureInsertedRowCount(String sql) {
+        if (!containsIgnoreCase(sql, "ROW_COUNT") || !isCreateRoutineStatement(sql)) {
+            return sql;
+        }
+        List<RoutineSqlStatement> statements = routineSqlStatements(sql);
+        StringBuilder converted = new StringBuilder(sql);
+        for (int index = statements.size() - 1; index >= 0; index--) {
+            RoutineSqlStatement statement = statements.get(index);
+            if (!startsKeyword(sql, statement.start(), "INSERT")) {
+                continue;
+            }
+            int into = skipWhitespaceAndComments(sql, statement.start() + "INSERT".length());
+            if (!startsKeyword(sql, into, "INTO")) {
+                continue;
+            }
+            int next = skipWhitespaceAndComments(sql, statement.end() + 1);
+            Matcher assignment = PROCEDURE_ROW_COUNT_ASSIGNMENT_PATTERN.matcher(sql).region(next, sql.length());
+            if (!assignment.lookingAt()) {
+                continue;
+            }
+            int terminator = skipWhitespaceAndComments(sql, assignment.end());
+            if (terminator == sql.length() || sql.charAt(terminator) != ';'
+                    || containsOnDuplicateKeyUpdate(sql.substring(statement.start(), statement.end()))) {
+                continue;
+            }
+            // DM's ROW_COUNT() can still refer to the caller's last statement.
+            converted.replace(assignment.start(1), assignment.end(1), "SQL%ROWCOUNT");
+        }
+        return converted.toString();
     }
 
     private String convertMysqlTemporaryCleanupHandler(String sql) {

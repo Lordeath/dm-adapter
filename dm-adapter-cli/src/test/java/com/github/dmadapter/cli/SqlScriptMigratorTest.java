@@ -7374,6 +7374,55 @@ class SqlScriptMigratorTest {
     }
 
     @Test
+    void convertsInsertedRowCountInMysqlBatchLoop() throws Exception {
+        ConvertedScript converted = migrateSingleScript("""
+                DELIMITER $$
+                CREATE PROCEDURE sample_insert_batches()
+                BEGIN
+                    DECLARE v_batch_rows INT;
+                    REPEAT
+                        INSERT INTO sample_target(id, note)
+                        SELECT src.id, 'ROW_COUNT()' FROM sample_source src
+                        WHERE NOT EXISTS (SELECT 1 FROM sample_target dest WHERE dest.id = src.id)
+                        LIMIT 1000;
+                        -- ROW_COUNT() is the source expression.
+                        SET v_batch_rows = row_count ( );
+                    UNTIL v_batch_rows = 0 END REPEAT;
+                END$$
+                DELIMITER ;
+                """);
+
+        assertThat(converted.report().manualReviewSqlCount()).isZero();
+        assertThat(converted.sql()).containsSubsequence("LOOP", "INSERT INTO sample_target", "'ROW_COUNT()'",
+                "LIMIT 1000;", "-- ROW_COUNT() is the source expression.", "v_batch_rows := SQL%ROWCOUNT;",
+                "EXIT WHEN v_batch_rows = 0;", "END LOOP;");
+        assertThat(converted.report().files()).singleElement().satisfies(file ->
+                assertThat(file.appliedRules()).contains("MYSQL_PROCEDURE_INSERT_ROW_COUNT_TO_DM"));
+    }
+
+    @Test
+    void keepsRowCountOutsideAnAdjacentPlainInsertAssignment() throws Exception {
+        ConvertedScript converted = migrateSingleScript("""
+                DELIMITER $$
+                CREATE PROCEDURE sample_conditional_insert(IN p_insert INT)
+                BEGIN
+                    DECLARE v_rows INT;
+                    IF p_insert = 1 THEN
+                        INSERT INTO sample_target(id) VALUES (1);
+                    END IF;
+                    SET v_rows = ROW_COUNT();
+                    INSERT INTO sample_target(id) VALUES (2);
+                    SET v_rows = ROW_COUNT() + 1;
+                END$$
+                DELIMITER ;
+                SELECT ROW_COUNT();
+                """);
+
+        assertThat(converted.sql()).contains("v_rows := ROW_COUNT();", "v_rows := ROW_COUNT() + 1;",
+                "SELECT ROW_COUNT();").doesNotContain("SQL%ROWCOUNT");
+    }
+
+    @Test
     void preservesRepeatFunctionInProcedureCaseExpression() throws Exception {
         ConvertedScript converted = migrateSingleScript("""
                 DELIMITER $$
