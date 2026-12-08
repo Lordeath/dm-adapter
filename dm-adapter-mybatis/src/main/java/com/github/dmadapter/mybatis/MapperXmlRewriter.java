@@ -222,6 +222,26 @@ public class MapperXmlRewriter {
     private static final String GROUPED_QUERY_REFERENCE =
             GROUPED_QUERY_LABEL + "(?:\\s*\\.\\s*" + GROUPED_QUERY_LABEL + ")*";
     private static final String SIMPLE_IDENTIFIER = "[A-Za-z_][A-Za-z0-9_$]*";
+    private static final String UNQUOTED_COLUMN = SIMPLE_IDENTIFIER + "(?:\\s*\\.\\s*" + SIMPLE_IDENTIFIER + ")*";
+    private static final Pattern GROUPED_HAVING_COMPARISON = Pattern.compile(
+            "\\s*(?<alias>" + SIMPLE_IDENTIFIER + ")\\s*(?:!=|&lt;&gt;|&lt;=?|&gt;=?|[=<>]=?)\\s*"
+                    + "(?:[+-]?\\d+(?:\\.\\d+)?|#\\{[^{}]+})\\s*"
+    );
+    private static final Pattern GROUPED_AGGREGATE_TOKEN = Pattern.compile(
+            "\\s*(?:(?<function>" + SIMPLE_IDENTIFIER + ")\\s*\\(|(?<column>" + UNQUOTED_COLUMN + ")"
+                    + "|(?<open>\\()|(?<close>\\))|'(?:''|[^'&\\\\])*'|\\d+(?:\\.\\d+)?"
+                    + "|&lt;&gt;|&lt;|&gt;|!=|[=+,*]|-(?!-)|/(?!\\*))"
+    );
+    private static final Set<String> GROUPED_AGGREGATE_KEYWORDS = Set.of(
+            "CASE", "WHEN", "THEN", "ELSE", "END", "AND", "OR", "NOT", "IS", "NULL", "DISTINCT"
+    );
+    private static final Set<String> UNSAFE_GROUPED_AGGREGATE_IDENTIFIERS = Set.of(
+            "SELECT", "FROM", "WHERE", "OVER", "ORDER", "GROUP", "LIMIT", "OFFSET", "FETCH", "WITH", "AS",
+            "CURRENT_DATE", "CURRENT_TIME", "CURRENT_TIMESTAMP", "LOCALTIME", "LOCALTIMESTAMP",
+            "SYSDATE", "SYSTIMESTAMP", "NEXTVAL", "CURRVAL"
+    );
+    private static final Set<String> GROUPED_HAVING_AGGREGATES = Set.of("AVG", "COUNT", "MAX", "MIN", "SUM");
+    private static final Set<String> GROUPED_AGGREGATE_SCALAR_FUNCTIONS = Set.of("ABS", "COALESCE", "IFNULL", "NULLIF");
     private static final String SIMPLE_RELATION =
             DM_IDENTIFIER + "(?:\\s*\\.\\s*" + DM_IDENTIFIER + ")?";
     private static final Pattern DYNAMIC_DESCENDANT_USER_VARIABLE_TRAVERSAL_PATTERN = Pattern.compile(
@@ -3913,7 +3933,10 @@ public class MapperXmlRewriter {
         String havingContent = body.substring(havingStart, scope.havingEnd());
         String unsafeAliasReason = unsafeAggregateHavingAliasReason(havingContent, unsafeAggregateAliases);
         if (!unsafeAliasReason.isBlank()) {
-            return ScopeHavingConversion.manualReview(body, unsafeAliasReason);
+            ScopeHavingConversion groupedComparison = expandGroupedHavingComparison(body, view, scope, selectList,
+                    havingContent, unsafeAggregateAliases);
+            return groupedComparison.changed() ? groupedComparison
+                    : ScopeHavingConversion.manualReview(body, unsafeAliasReason);
         }
         int groupStart = scope.groupIndex() + "GROUP BY".length();
         String groupByContent = body.substring(groupStart, scope.havingIndex());
@@ -3997,6 +4020,114 @@ public class MapperXmlRewriter {
             rules.add(MYBATIS_DYNAMIC_HAVING_SIMPLE_CONDITION_TO_WHERE_RULE);
         }
         return new ScopeHavingConversion(converted, rules, true);
+    }
+
+    private ScopeHavingConversion expandGroupedHavingComparison(
+            String body, String view, SelectScope scope, String selectList, String condition,
+            Map<String, SelectAlias> aggregateAliases
+    ) {
+        Matcher comparison = GROUPED_HAVING_COMPARISON.matcher(condition);
+        if (!comparison.matches() || selectList.indexOf('<') >= 0
+                || !openXmlTagsAt(body, scope.groupIndex()).isEmpty()
+                || !openXmlTagsAt(body, scope.havingIndex()).isEmpty()) {
+            return ScopeHavingConversion.unchanged(body);
+        }
+        String label = comparison.group("alias");
+        SelectAlias alias = aggregateAliases.get(identifierKey(label));
+        if (alias == null || groupedSelectProjectionReferences(selectList, label).isEmpty()) {
+            return ScopeHavingConversion.unchanged(body);
+        }
+
+        int groupStart = skipWhitespace(view, scope.groupIndex() + "GROUP".length()) + "BY".length();
+        String grouping = body.substring(groupStart, scope.havingIndex());
+        String groupingView = view.substring(groupStart, scope.havingIndex());
+        if (grouping.indexOf('<') >= 0 || grouping.indexOf('`') >= 0 || grouping.contains("${")
+                || grouping.contains("#{") || grouping.contains("/*!") || groupingView.indexOf(';') >= 0
+                || containsKeyword(groupingView, "WITH")) {
+            return ScopeHavingConversion.unchanged(body);
+        }
+        // Apply the same joined projection alias resolution used elsewhere, limited to whole grouping keys.
+        Map<String, SelectAlias> joinedAliases = scope.depth() == 0
+                && findTopLevelKeyword(view, "JOIN", scope.fromIndex(), scope.groupIndex(), scope.depth()) >= 0
+                ? simpleQualifiedSelectAliases(selectList) : Map.of();
+        Set<String> groupedColumns = new LinkedHashSet<>();
+        int offset = 0;
+        List<TextReplacement> replacements = new ArrayList<>();
+        for (String item : splitTopLevelComma(groupingView)) {
+            int start = offset + leadingWhitespaceLength(item);
+            String column = item.strip();
+            if (column.matches(UNQUOTED_COLUMN)
+                    && grouping.substring(offset, offset + item.length()).strip().equals(column)) {
+                SelectAlias groupAlias = joinedAliases.get(identifierKey(column));
+                if (groupAlias == null) {
+                    groupedColumns.add(groupedQueryReferenceKey(column));
+                } else if (groupAlias.expression().matches(UNQUOTED_COLUMN)) {
+                    replacements.add(new TextReplacement(start, start + column.length(), groupAlias.expression()));
+                    groupedColumns.add(groupedQueryReferenceKey(groupAlias.expression()));
+                }
+            }
+            offset += item.length() + 1;
+        }
+        if (!isDeterministicGroupedAggregate(alias.expression(), groupedColumns)) {
+            return ScopeHavingConversion.unchanged(body);
+        }
+
+        TextRewrite groupRewrite = applyTextReplacements(grouping, replacements);
+        int havingStart = scope.havingIndex() + "HAVING".length();
+        String converted = body.substring(0, groupStart) + groupRewrite.text()
+                + body.substring(scope.havingIndex(), havingStart + comparison.start("alias"))
+                + "(" + alias.expression() + ")" + body.substring(havingStart + comparison.end("alias"));
+        List<String> rules = new ArrayList<>();
+        rules.add(MYBATIS_DYNAMIC_HAVING_AGGREGATE_ALIAS_TO_EXPRESSION_RULE);
+        if (groupRewrite.changed()) {
+            rules.add(MYBATIS_JOINED_SELECT_ALIAS_REFERENCE_QUALIFIED_RULE);
+        }
+        return new ScopeHavingConversion(converted, rules, true);
+    }
+
+    private boolean isDeterministicGroupedAggregate(String expression, Set<String> groupedColumns) {
+        if (expression.contains("#{") || expression.contains("${")) {
+            return false;
+        }
+        Matcher tokens = GROUPED_AGGREGATE_TOKEN.matcher(expression);
+        int depth = 0;
+        int aggregateDepth = -1;
+        boolean hasAggregate = false;
+        for (int index = 0; index < expression.length(); index = tokens.end()) {
+            if (!tokens.region(index, expression.length()).lookingAt()) {
+                return false;
+            }
+            String function = tokens.group("function");
+            String column = tokens.group("column");
+            if (function != null) {
+                depth++;
+                String name = function.toUpperCase(Locale.ROOT);
+                if (GROUPED_HAVING_AGGREGATES.contains(name) && aggregateDepth < 0) {
+                    aggregateDepth = depth;
+                    hasAggregate = true;
+                } else if (!GROUPED_AGGREGATE_SCALAR_FUNCTIONS.contains(name)) {
+                    return false;
+                }
+            } else if (tokens.group("open") != null) {
+                depth++;
+            } else if (tokens.group("close") != null) {
+                if (depth == aggregateDepth) {
+                    aggregateDepth = -1;
+                }
+                if (--depth < 0) {
+                    return false;
+                }
+            } else if (column != null) {
+                String key = groupedQueryReferenceKey(column);
+                String name = key.substring(key.lastIndexOf('.') + 1).toUpperCase(Locale.ROOT);
+                if (UNSAFE_GROUPED_AGGREGATE_IDENTIFIERS.contains(name)
+                        || (aggregateDepth < 0 && !GROUPED_AGGREGATE_KEYWORDS.contains(column.toUpperCase(Locale.ROOT))
+                        && !groupedColumns.contains(key))) {
+                    return false;
+                }
+            }
+        }
+        return hasAggregate && depth == 0;
     }
 
     private ScopeHavingConversion moveGroupedHavingAliasToOuterWhere(

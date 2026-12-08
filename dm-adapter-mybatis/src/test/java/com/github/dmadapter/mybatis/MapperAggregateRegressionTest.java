@@ -162,6 +162,82 @@ class MapperAggregateRegressionTest {
     }
 
     @Test
+    void expandsGroupedCaseAliasInSharedHavingComparison() throws Exception {
+        Migration migration = migrate(groupedHavingFragment("base.amount, source_count, source_total"));
+
+        assertThat(migration.result().manualReviewItems()).isEmpty();
+        assertThat(migration.result().automaticConversions()).singleElement().satisfies(item ->
+                assertThat(item.appliedRules()).contains(
+                        MapperXmlRewriter.MYBATIS_DYNAMIC_HAVING_AGGREGATE_ALIAS_TO_EXPRESSION_RULE));
+        Configuration configuration = read(migration.output());
+        for (String method : List.of("query", "page")) {
+            var statement = configuration.getMappedStatement("com.example.SampleMapper." + method);
+            for (var args : List.of(Map.<String, Object>of("threshold", 0),
+                    Map.<String, Object>of("threshold", 0, "start", 7))) {
+                BoundSql bound = statement.getBoundSql(args);
+                String sql = bound.getSql().replaceAll("\\s+", " ");
+                assertThat(sql).contains("GROUP BY base.id, base.amount, totals.item_count, totals.total_amount, CASE")
+                        .contains("HAVING (CASE WHEN totals.item_count = 1 THEN base.amount "
+                                + "WHEN COALESCE(totals.total_amount, 0) = ABS(base.amount) "
+                                + "THEN SUM(detail.amount) ELSE base.amount END) != ?")
+                        .endsWith("ORDER BY base.id DESC");
+                assertThat(bound.getParameterMappings()).extracting(mapping -> mapping.getProperty())
+                        .containsExactlyElementsOf(args.containsKey("start")
+                                ? List.of("start", "start", "threshold") : List.of("threshold"));
+            }
+        }
+    }
+
+    @Test
+    void keepsMixedHavingForReviewWhenAGroupingKeyIsMissingOrConditional() throws Exception {
+        for (String groupKeys : List.of("base.amount, source_count",
+                "base.amount, source_count /*, totals.total_amount, */",
+                "base.amount, source_count <if test=\"start != null\">, source_total</if>")) {
+            Migration migration = migrate(groupedHavingFragment(groupKeys));
+
+            assertThat(migration.result().manualReviewItems()).singleElement().satisfies(item ->
+                    assertThat(item.reason()).contains("mixes aggregate output with non-aggregate column references"));
+            assertThat(migration.sql()).contains("HAVING net_amount != #{threshold}");
+        }
+    }
+
+    @Test
+    void keepsMixedHavingForReviewWhenExpansionWouldRepeatAFunctionOrBinding() throws Exception {
+        for (String expression : List.of("RAND()", "#{extra}", "'#{extra}'", "CURRENT_TIMESTAMP")) {
+            Migration migration = migrate(groupedHavingFragment("base.amount, source_count, source_total")
+                    .replace("SUM(detail.amount)", "SUM(detail.amount + " + expression + ")"));
+
+            assertThat(migration.result().manualReviewItems()).hasSize(1);
+            assertThat(migration.sql()).contains("HAVING net_amount != #{threshold}");
+        }
+    }
+
+    private String groupedHavingFragment(String groupKeys) {
+        return """
+                <sql id="groupedRows">
+                    SELECT base.id, totals.item_count AS source_count, totals.total_amount AS source_total,
+                           CASE WHEN totals.item_count = 1 THEN base.amount
+                                WHEN COALESCE(totals.total_amount, 0) = ABS(base.amount)
+                                THEN SUM(detail.amount) ELSE base.amount END AS net_amount
+                    FROM sample_base base
+                    LEFT JOIN sample_detail detail ON detail.base_id = base.id
+                    LEFT JOIN (
+                        SELECT d.base_id, COUNT(*) AS item_count, SUM(ABS(d.amount)) AS total_amount
+                        FROM sample_detail d
+                        <where><if test="start != null">d.day_no &gt;= #{start}</if></where>
+                        GROUP BY d.base_id
+                    ) totals ON totals.base_id = base.id
+                    <where><if test="start != null">base.day_no &gt;= #{start}</if></where>
+                    GROUP BY base.id, %s, CASE WHEN totals.item_count = 1 THEN base.label ELSE NULL END
+                    HAVING net_amount != #{threshold}
+                    ORDER BY base.id DESC
+                </sql>
+                <select id="query" resultType="map"><include refid="groupedRows"/></select>
+                <select id="page" resultType="map"><include refid="groupedRows"/></select>
+                """.formatted(groupKeys);
+    }
+
+    @Test
     void retainsUnknownPeriodExpressionAndDynamicAggregateFragmentsForReview() throws Exception {
         Migration migration = migrate("""
                 <select id="query" resultType="map">
