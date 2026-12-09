@@ -640,6 +640,7 @@ class SqlScriptMigrator {
     );
     private static final Pattern MYSQL_SIGNAL_MANUAL_REVIEW_PATTERN =
             Pattern.compile("(?is)\\bSIGNAL\\s+SQLSTATE\\b");
+    private static final Pattern CONDITIONAL_PREPARED_COUNT_COMPARISON = Pattern.compile("\\s*([=>])\\s*0\\s*");
     private static final Map<Pattern, String> MANUAL_REVIEW_PATTERNS = Map.of(
             MYSQL_DECLARE_HANDLER_MANUAL_REVIEW_PATTERN,
             "MySQL procedure HANDLER syntax needs manual confirmation for Dameng.",
@@ -5051,14 +5052,15 @@ class SqlScriptMigrator {
             comparison = exists.group(1) == null ? "> 0" : "= 0";
         } else {
             int close = condition.startsWith("(") ? findMatchingParen(condition, 0) : -1;
-            if (close < 0 || !condition.substring(close + 1).matches("\\s*=\\s*0\\s*")) {
+            Matcher countComparison = CONDITIONAL_PREPARED_COUNT_COMPARISON.matcher(condition);
+            if (close < 0 || !countComparison.region(close + 1, condition.length()).matches()) {
                 return null;
             }
             query = condition.substring(1, close).strip();
             if (!Pattern.compile("(?is)^SELECT\\s+COUNT\\s*\\(\\s*\\*\\s*\\)\\s+FROM\\b").matcher(query).find()) {
                 return null;
             }
-            comparison = "= 0";
+            comparison = countComparison.group(1) + " 0";
         }
         Matcher select = Pattern.compile("(?is)^SELECT\\s+(?:1|COUNT\\s*\\(\\s*\\*\\s*\\))\\s+FROM\\s+"
                 + "(?<table>" + SQL_OBJECT_IDENTIFIER_TOKEN + ")\\s+WHERE\\s+"

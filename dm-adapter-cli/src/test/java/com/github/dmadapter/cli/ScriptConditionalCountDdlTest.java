@@ -82,6 +82,43 @@ class ScriptConditionalCountDdlTest {
     }
 
     @Test
+    void addsColumnOnlyWhenDirectCountIsZeroAndPreservesStatementMappings() throws Exception {
+        String source = """
+                -- synthetic column upgrade
+                SET @sample_sql = IF((SELECT COUNT(*) FROM information_schema.columns
+                    WHERE table_schema = DATABASE() AND table_name = 'sample_table' AND column_name = 'sample_status') > 0,
+                    'SELECT 1', 'ALTER TABLE sample_table ADD COLUMN sample_status int NOT NULL DEFAULT 0 COMMENT ''示例状态''');
+                PREPARE sample_stmt FROM @sample_sql;
+                EXECUTE sample_stmt;
+                DEALLOCATE PREPARE sample_stmt;
+                """;
+
+        Converted converted = migrate(source);
+
+        assertFullyConverted(converted);
+        List<String> statements = SqlScriptParser.statements(converted.sql());
+        assertThat(statements).hasSize(4);
+        assertThat(statements.get(2)).contains("SELECT COUNT(*) INTO dm_adapter_guard_count FROM ALL_TAB_COLUMNS")
+                .contains("OWNER = SF_GET_SCHEMA_NAME_BY_ID(CURRENT_SCHID)")
+                .contains("UPPER(TABLE_NAME) = UPPER('sample_table')", "UPPER(COLUMN_NAME) = UPPER('sample_status')")
+                .contains("""
+                        IF dm_adapter_guard_count > 0 THEN
+                                NULL;
+                            ELSE
+                                EXECUTE IMMEDIATE 'ALTER TABLE sample_table ADD sample_status int NOT NULL DEFAULT 0';
+                                EXECUTE IMMEDIATE 'COMMENT ON COLUMN sample_table.sample_status IS ''示例状态''';
+                            END IF;
+                        """.strip());
+        assertThat(statements.get(2).split("SELECT COUNT", -1)).hasSize(2);
+        for (int index : List.of(0, 1, 3)) {
+            assertThat(statements.get(index)).contains("NULL").doesNotContain("EXECUTE IMMEDIATE", "SELECT COUNT");
+        }
+
+        assertRetainedForReview(source.replace(") > 0,", ") >= 0,"));
+        assertRetainedForReview(source.replace(") > 0,", ") > 1,"));
+    }
+
+    @Test
     void retainsQueriesWhoseScalarCountOrPredicateCannotBeProven() throws Exception {
         String source = sequence("sample_note", "varchar(100)");
         for (String unsafe : List.of(
