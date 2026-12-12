@@ -641,6 +641,13 @@ class SqlScriptMigrator {
     private static final Pattern MYSQL_SIGNAL_MANUAL_REVIEW_PATTERN =
             Pattern.compile("(?is)\\bSIGNAL\\s+SQLSTATE\\b");
     private static final Pattern CONDITIONAL_PREPARED_COUNT_COMPARISON = Pattern.compile("\\s*([=>])\\s*0\\s*");
+    private static final Pattern CONDITIONAL_PREPARED_INDEX_GUARD = Pattern.compile(
+            "(?is)^\\(\\s*SELECT\\s+COUNT\\s*\\(\\s*(?:\\*|1)\\s*\\)\\s+FROM\\s+information_schema\\s*\\.\\s*"
+                    + "(?:STATISTICS|`STATISTICS`|\"STATISTICS\")\\s+WHERE\\s+"
+                    + "TABLE_SCHEMA\\s*=\\s*DATABASE\\s*\\(\\s*\\)\\s+AND\\s+"
+                    + "TABLE_NAME\\s*=\\s*'(?<table>[A-Za-z_][A-Za-z0-9_$]*)'\\s+AND\\s+"
+                    + "INDEX_NAME\\s*=\\s*(?:'(?<index>[A-Za-z_][A-Za-z0-9_$]*)'|@(?<variable>[A-Za-z_][A-Za-z0-9_$]*))"
+                    + "\\s*\\)\\s*=\\s*0$");
     private static final Map<Pattern, String> MANUAL_REVIEW_PATTERNS = Map.of(
             MYSQL_DECLARE_HANDLER_MANUAL_REVIEW_PATTERN,
             "MySQL procedure HANDLER syntax needs manual confirmation for Dameng.",
@@ -4903,15 +4910,26 @@ class SqlScriptMigrator {
             if (arguments.size() != 3) {
                 continue;
             }
-            List<ConditionalPreparedGuard> guards = conditionalPreparedGuards(arguments.get(0).strip());
+            String condition = arguments.get(0).strip();
             String trueSql = conditionalPreparedLiteral(arguments.get(1).strip());
             String falseSql = conditionalPreparedLiteral(arguments.get(2).strip());
-            if (guards.isEmpty() || trueSql == null || falseSql == null) {
+            if (trueSql == null || falseSql == null) {
+                continue;
+            }
+            String previous = index == 0 ? "" : splitLeadingSqlPrefix(statements.get(index - 1)).body();
+            String indexBlock = conditionalPreparedIndexBlock(condition, trueSql, falseSql, previous);
+            if (indexBlock != null && planConditionalPreparedBlock(statements, state, index, indexBlock,
+                    List.of(MYSQL_SCRIPT_DYNAMIC_DDL_TO_EXECUTE_IMMEDIATE_RULE))) {
+                index += 3;
+                continue;
+            }
+            List<ConditionalPreparedGuard> guards = conditionalPreparedGuards(condition);
+            if (guards.isEmpty()) {
                 continue;
             }
             boolean insertSelect = preparedInsertSelectHead(trueSql).lookingAt()
                     || preparedInsertSelectHead(falseSql).lookingAt();
-            if (insertSelect && !isGuardedPreparedInsertSelect(arguments.get(0).strip(), trueSql, falseSql)) {
+            if (insertSelect && !isGuardedPreparedInsertSelect(condition, trueSql, falseSql)) {
                 continue;
             }
             Map<String, PreparedValue> bindings = new LinkedHashMap<>();
@@ -4965,30 +4983,81 @@ class SqlScriptMigrator {
             String block = "DECLARE\n    " + String.join("\n    ", declarations) + "\nBEGIN\n    "
                     + String.join("\n    ", queries) + "\n    IF " + String.join(" AND ", comparisons)
                     + " THEN\n        " + whenTrue + "\n    ELSE\n        " + whenFalse + "\n    END IF;\nEND";
-            if (!manualReviewReason(block).isBlank() || !GeneratedSqlStaticInspector.manualReviewReason(block).isBlank()) {
-                continue;
-            }
-            state.sessionVariables.addAll(sessionVariables);
             List<String> rules = new ArrayList<>();
             rules.add(insertSelect ? MYSQL_SCRIPT_CONDITIONAL_INSERT_SELECT_RULE
                     : MYSQL_SCRIPT_DYNAMIC_DDL_TO_EXECUTE_IMMEDIATE_RULE);
             if (!sessionVariables.isEmpty()) {
                 rules.add(DM_SCRIPT_SESSION_VARIABLE_PACKAGE_RULE);
             }
-            for (int offset = 0; offset < 4; offset++) {
-                String original = statements.get(index + offset);
-                LeadingSqlPrefix prefix = splitLeadingSqlPrefix(original);
-                // The whole sequence is contiguous. Evaluate the guard once at EXECUTE,
-                // with no intervening SQL, and keep all four validation-plan entries.
-                ScriptStatementConversion conversion = offset == 2
-                        ? new ScriptStatementConversion(original, prefix.prefix() + block, prefix.prefix() + block,
-                                true, false, "", rules)
-                        : dynamicDdlNoopConversion(original, prefix,
-                                "conditional prepared SQL is handled by its EXECUTE block");
-                state.conditionalPreparedConversions.put(index + offset + 1, conversion);
+            if (planConditionalPreparedBlock(statements, state, index, block, rules)) {
+                state.sessionVariables.addAll(sessionVariables);
+                index += 3;
             }
-            index += 3;
         }
+    }
+
+    private boolean planConditionalPreparedBlock(
+            List<String> statements, ScriptDynamicDdlState state, int index, String block, List<String> rules
+    ) {
+        if (!manualReviewReason(block).isBlank() || !GeneratedSqlStaticInspector.manualReviewReason(block).isBlank()) {
+            return false;
+        }
+        // Evaluate the guard once at EXECUTE and keep all four validation-plan entries.
+        for (int offset = 0; offset < 4; offset++) {
+            String original = statements.get(index + offset);
+            LeadingSqlPrefix prefix = splitLeadingSqlPrefix(original);
+            ScriptStatementConversion conversion = offset == 2
+                    ? new ScriptStatementConversion(original, prefix.prefix() + block, prefix.prefix() + block,
+                            true, false, "", rules)
+                    : dynamicDdlNoopConversion(original, prefix,
+                            "conditional prepared SQL is handled by its EXECUTE block");
+            state.conditionalPreparedConversions.put(index + offset + 1, conversion);
+        }
+        return true;
+    }
+
+    private String conditionalPreparedIndexBlock(String condition, String trueSql, String falseSql, String previous) {
+        Matcher guard = CONDITIONAL_PREPARED_INDEX_GUARD.matcher(condition);
+        if (!guard.matches() || !Pattern.compile("(?is)^ALTER\\s+TABLE\\s+(?:" + SQL_SIMPLE_IDENTIFIER_TOKEN
+                + ")\\s+ADD\\s+(?:UNIQUE\\s+)?(?:INDEX|KEY)\\s+").matcher(trueSql).find()) {
+            return null;
+        }
+        String index = guard.group("index");
+        if (index == null) {
+            ScriptUserVariableAssignment assignment = scriptUserVariableAssignment(previous);
+            if (assignment == null || !assignment.name().equalsIgnoreCase(guard.group("variable"))
+                    || !assignment.literal().matches("'[A-Za-z_][A-Za-z0-9_$]*'")) {
+                return null;
+            }
+            index = singleQuotedSqlLiteralValue(assignment.literal());
+        }
+        ScriptIndexExistenceCheck check = new ScriptIndexExistenceCheck("", "", guard.group("table"), index);
+        if (!dynamicIndexDdlMatchesCheck(trueSql, check)) {
+            return null;
+        }
+        String ddl = convertSingleMysqlAlterTableIndex(trueSql);
+        DamengCreateIndexDefinition definition = damengCreateIndexDefinition(ddl);
+        String onExisting = conditionalPreparedIndexSkipAction(falseSql);
+        return definition == null || onExisting == null ? null
+                : guardedCreateIndexBlock(definition, ddl, DM_CURRENT_SCHEMA_EXPRESSION, onExisting);
+    }
+
+    private String conditionalPreparedIndexSkipAction(String sql) {
+        if (sql.matches("(?is)DO\\s+0")) {
+            return "NULL;";
+        }
+        if (sql.matches("(?is)SELECT\\s+1")) {
+            return "SELECT 1 FROM DUAL;";
+        }
+        Matcher select = Pattern.compile("(?is)^SELECT\\s+(?=')").matcher(sql);
+        if (!select.find()) {
+            return null;
+        }
+        int end = skipSingleQuotedString(sql, select.end());
+        Matcher alias = Pattern.compile("(?is)\\s+AS\\s+([A-Za-z_][A-Za-z0-9_$]*)")
+                .matcher(sql).region(end, sql.length());
+        return alias.matches() ? "SELECT " + sql.substring(select.end(), end)
+                + " AS \"" + alias.group(1) + "\" FROM DUAL;" : null;
     }
 
     private List<String> conditionalPreparedArguments(String expression) {
@@ -5551,22 +5620,7 @@ class SqlScriptMigrator {
                 return null;
             }
             convertedSql = leadingSqlPrefix.prefix()
-                    + "DECLARE\n"
-                    + "    dm_existing_count INT;\n"
-                    + "BEGIN\n"
-                    + equivalentIndexCountSql(
-                            indexDefinition.tableName(),
-                            indexDefinition.unique(),
-                            indexDefinition.columns(),
-                            "dm_existing_count",
-                            schemaExpression,
-                            "    "
-                    )
-                    + ";\n\n"
-                    + "    IF dm_existing_count = 0 THEN\n"
-                    + "        EXECUTE IMMEDIATE " + sqlStringLiteral(assignment.ddl()) + ";\n"
-                    + "    END IF;\n"
-                    + "END";
+                    + guardedCreateIndexBlock(indexDefinition, assignment.ddl(), schemaExpression, "");
         } else {
             convertedSql = leadingSqlPrefix.prefix()
                     + "DECLARE\n"
@@ -5591,6 +5645,22 @@ class SqlScriptMigrator {
                 "",
                 List.of(MYSQL_SCRIPT_DYNAMIC_DDL_TO_EXECUTE_IMMEDIATE_RULE)
         );
+    }
+
+    private String guardedCreateIndexBlock(
+            DamengCreateIndexDefinition definition, String ddl, String schemaExpression, String onExisting
+    ) {
+        return "DECLARE\n"
+                + "    dm_existing_count INT;\n"
+                + "BEGIN\n"
+                + equivalentIndexCountSql(definition.tableName(), definition.unique(), definition.columns(),
+                        "dm_existing_count", schemaExpression, "    ")
+                + ";\n\n"
+                + "    IF dm_existing_count = 0 THEN\n"
+                + "        EXECUTE IMMEDIATE " + sqlStringLiteral(ddl) + ";\n"
+                + (onExisting.isEmpty() ? "" : "    ELSE\n        " + onExisting + "\n")
+                + "    END IF;\n"
+                + "END";
     }
 
     private ScriptStatementConversion convertScriptCurrentSchemaVariableAssignment(

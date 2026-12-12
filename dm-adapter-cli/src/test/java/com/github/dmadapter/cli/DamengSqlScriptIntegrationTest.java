@@ -891,6 +891,46 @@ class DamengSqlScriptIntegrationTest {
     }
 
     @Test
+    void createsCountGuardedIndexOnceAndReturnsTheSkipMessageOnRerun() throws Exception {
+        String schema = requiredEnvironment("DM_ADAPTER_INTEGRATION_SCHEMA");
+        String table = "SAMPLE_EVENTS_" + Long.toHexString(System.nanoTime()).toUpperCase(Locale.ROOT);
+        List<String> converted = migrateIntegrationFixture("count_index.sql", """
+                SET @index_name = 'idx_state';
+                SET @ddl = (
+                    SELECT IF(COUNT(*) = 0,
+                        'ALTER TABLE %s ADD INDEX idx_state (sample_state, sample_id)',
+                        'SELECT ''示例索引已存在'' AS msg')
+                    FROM information_schema.STATISTICS
+                    WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = '%s' AND INDEX_NAME = @index_name
+                );
+                PREPARE sample_stmt FROM @ddl;
+                EXECUTE sample_stmt;
+                DEALLOCATE PREPARE sample_stmt;
+                """.formatted(table, table), schema);
+        assertThat(converted).hasSize(5);
+
+        try (Connection connection = integrationConnection(); Statement statement = connection.createStatement()) {
+            statement.execute("SET SCHEMA \"" + schema + "\"");
+            try {
+                statement.execute("CREATE TABLE " + table + " (sample_id INT, sample_state INT)");
+                executeStatements(statement, converted);
+                assertThat(indexCount(connection, schema, table, table + "_idx_state")).isEqualTo(1);
+
+                assertThat(statement.execute(converted.get(3))).isTrue();
+                try (ResultSet row = statement.getResultSet()) {
+                    assertThat(row.getMetaData().getColumnLabel(1)).isEqualTo("msg");
+                    assertThat(row.next()).isTrue();
+                    assertThat(row.getString(1)).isEqualTo("示例索引已存在");
+                    assertThat(row.next()).isFalse();
+                }
+                assertThat(indexCount(connection, schema, table, table + "_idx_state")).isEqualTo(1);
+            } finally {
+                dropQuietly(statement, "DROP TABLE IF EXISTS " + table);
+            }
+        }
+    }
+
+    @Test
     void refreshesDatetimeWithDeclaredPrecisionOnUpdate() throws Exception {
         String schema = requiredEnvironment("DM_ADAPTER_INTEGRATION_SCHEMA");
         String table = "SAMPLE_CLOCK_" + Long.toHexString(System.nanoTime()).toUpperCase(Locale.ROOT);

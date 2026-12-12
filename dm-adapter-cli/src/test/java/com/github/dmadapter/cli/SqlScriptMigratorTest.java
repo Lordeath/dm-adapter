@@ -825,6 +825,71 @@ class SqlScriptMigratorTest {
     }
 
     @Test
+    void convertsCountGuardedIndexesWithReassignedNamesAndPreservesSkipResults() throws Exception {
+        String sequence = countGuardedIndexSequence();
+        String nextSequence = sequence.replace("sample_event", "sample_task")
+                .replace("sample_state", "sample_owner").replace("COUNT(*)", "COUNT(1)");
+
+        ConvertedScript converted = migrateSingleScript(sequence + nextSequence);
+
+        assertThat(converted.report().manualReviewItems()).isEmpty();
+        assertThat(converted.sql()).doesNotContain("SET @", "information_schema", "PREPARE sample_stmt FROM");
+        List<String> statements = SqlScriptParser.statements(converted.sql());
+        assertThat(statements).hasSize(10);
+        assertThat(statements.get(3)).contains("I.OWNER = SF_GET_SCHEMA_NAME_BY_ID(CURRENT_SCHID)",
+                "UPPER(I.TABLE_NAME) = UPPER('sample_event')", "UPPER(C.COLUMN_NAME) = UPPER('sample_state')",
+                "IF dm_existing_count = 0 THEN",
+                "EXECUTE IMMEDIATE 'CREATE INDEX sample_event_lookup ON `sample_event` (`sample_state`, `sample_id`)';",
+                "ELSE\n        SELECT '示例索引 ''sample_event_lookup'' 已存在' AS \"msg\" FROM DUAL;");
+        assertThat(statements.get(8)).contains("UPPER(I.TABLE_NAME) = UPPER('sample_task')",
+                "UPPER(C.COLUMN_NAME) = UPPER('sample_owner')",
+                "EXECUTE IMMEDIATE 'CREATE INDEX sample_task_lookup ON `sample_task` (`sample_owner`, `sample_id`)';",
+                "SELECT '示例索引 ''sample_task_lookup'' 已存在' AS \"msg\" FROM DUAL;")
+                .doesNotContain("sample_event");
+        assertThat(List.of(statements.get(0), statements.get(1), statements.get(2), statements.get(4),
+                statements.get(5), statements.get(6), statements.get(7), statements.get(9)))
+                .allSatisfy(statement -> assertThat(statement).contains("NULL;").doesNotContain("CREATE INDEX"));
+    }
+
+    @Test
+    void retainsCountGuardedIndexesWhenNamesActionsOrExecutionCannotBeMatched() throws Exception {
+        String source = countGuardedIndexSequence();
+        for (String unsafe : List.of(
+                source.replace("SET @index_name = 'sample_event_lookup';", ""),
+                source.replace("ADD INDEX `sample_event_lookup`", "ADD INDEX `other_index`"),
+                source.replace("TABLE_NAME = 'sample_event'", "TABLE_NAME = 'other_table'"),
+                source.replace("TABLE_SCHEMA = DATABASE()", "TABLE_SCHEMA = 'other_schema'"),
+                source.replace("AND INDEX_NAME", "OR INDEX_NAME"),
+                source.replace("INDEX_NAME = @index_name", "INDEX_NAME = @index_name GROUP BY table_name"),
+                source.replace("AS msg'", "AS msg FROM sample_event'"),
+                source.replace("COUNT(*) = 0", "COUNT(*) > 0"),
+                source.replace("DEALLOCATE PREPARE sample_stmt;", ""),
+                source.replace("PREPARE sample_stmt FROM", "SELECT 1; PREPARE sample_stmt FROM"),
+                source + "SELECT @ddl;")) {
+            ConvertedScript converted = migrateSingleScript(unsafe);
+            assertThat(converted.report().manualReviewItems()).as(unsafe).isNotEmpty();
+            assertThat(converted.sql()).contains("SET @ddl", "PREPARE sample_stmt FROM @ddl")
+                    .doesNotContain("EXECUTE IMMEDIATE 'CREATE INDEX");
+        }
+    }
+
+    private String countGuardedIndexSequence() {
+        return """
+                SET @index_name = 'sample_event_lookup';
+                SET @ddl = (
+                    SELECT IF(COUNT(*) = 0,
+                        'ALTER TABLE `sample_event` ADD INDEX `sample_event_lookup` (`sample_state`,`sample_id`)',
+                        'SELECT ''示例索引 ''''sample_event_lookup'''' 已存在'' AS msg')
+                    FROM information_schema.STATISTICS
+                    WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'sample_event' AND INDEX_NAME = @index_name
+                );
+                PREPARE sample_stmt FROM @ddl;
+                EXECUTE sample_stmt;
+                DEALLOCATE PREPARE sample_stmt;
+                """;
+    }
+
+    @Test
     void doesNotExecuteCombinedScriptIndexDdlWhenPrepareSequenceIsIncomplete() throws Exception {
         ConvertedScript converted = migrateSingleScript("""
                 SET @ddl := (
